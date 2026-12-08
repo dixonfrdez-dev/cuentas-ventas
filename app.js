@@ -1,0 +1,728 @@
+// Cuentas de Ventas — PWA con Firebase (Auth + Firestore)
+import { firebaseConfig } from "./firebase-config.js";
+
+const OWNER_EMAIL = "dixonfrdez@gmail.com"; // dueño / admin principal
+const SDK = "https://www.gstatic.com/firebasejs/10.14.1";
+
+const $app = document.getElementById("app");
+const $modal = document.getElementById("modal-root");
+const $toast = document.getElementById("toast");
+
+// ---------- utilidades ----------
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const fmt = (n, d = 2) => (Number(n) || 0).toLocaleString("es-VE", { minimumFractionDigits: d, maximumFractionDigits: d });
+const usd = (n) => "$" + fmt(n);
+const bs = (n) => "Bs " + fmt(n);
+const qtyFmt = (n) => (Number(n) || 0).toLocaleString("es-VE", { maximumFractionDigits: 3 });
+
+/** Lee números escritos con coma o punto. thousandsDot: en Bs "1.060,3" o "1.060" = mil sesenta */
+export function parseNum(raw, { thousandsDot = false } = {}) {
+  let s = String(raw ?? "").trim().replace(/\s|\$|bs/gi, "");
+  if (!s) return NaN;
+  if (s.includes(",")) {
+    s = s.replace(/\./g, "").replace(",", ".");
+    s = s.replace(/,/g, "");
+  } else if ((s.match(/\./g) || []).length > 1) {
+    s = s.replace(/\./g, "");
+  } else if (thousandsDot && /^\d{1,3}\.\d{3}$/.test(s)) {
+    s = s.replace(".", "");
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function toast(msg) {
+  $toast.textContent = msg;
+  $toast.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => $toast.classList.remove("show"), 2600);
+}
+
+// Fechas en hora de Venezuela
+const TZ = "America/Caracas";
+const dayKey = (ms) => new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
+function weekStartKey(ms) {
+  const k = dayKey(ms);
+  const [y, m, d] = k.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const wd = (dt.getUTCDay() + 6) % 7; // lunes = 0
+  dt.setUTCDate(dt.getUTCDate() - wd);
+  return dt.toISOString().slice(0, 10);
+}
+function inPeriod(ms, period) {
+  if (period === "todo") return true;
+  const now = Date.now();
+  const k = dayKey(ms);
+  if (period === "hoy") return k === dayKey(now);
+  if (period === "semana") return k >= weekStartKey(now) && k <= dayKey(now);
+  if (period === "mes") return k.slice(0, 7) === dayKey(now).slice(0, 7);
+  return true;
+}
+const whenFmt = (ms) => new Intl.DateTimeFormat("es-VE", { timeZone: TZ, day: "2-digit", month: "short", hour: "numeric", minute: "2-digit" }).format(new Date(ms));
+const tsToMs = (v) => (v && typeof v.toMillis === "function" ? v.toMillis() : typeof v === "number" ? v : null);
+
+// ---------- cálculos (puros, testeables) ----------
+/** Recorre compras y ventas en orden y calcula costo promedio, ganancia por venta e inventario. */
+export function compute({ products = [], purchases = [], sales = [], customers = [], payments = [] }) {
+  const prod = {};
+  for (const p of products) prod[p.id] = { ...p, qty: 0, cost: 0, bought: 0, sold: 0 };
+  const events = [
+    ...purchases.map((x) => ({ t: "c", x })),
+    ...sales.map((x) => ({ t: "v", x })),
+  ].sort((a, b) => (a.x.at || 0) - (b.x.at || 0) || (a.t === "c" ? -1 : 1));
+  const saleInfo = {};
+  for (const e of events) {
+    const p = prod[e.x.productId] || (prod[e.x.productId] = { id: e.x.productId, name: e.x.productName || "Producto", qty: 0, cost: 0, bought: 0, sold: 0 });
+    if (e.t === "c") {
+      p.qty += e.x.qty;
+      p.cost += e.x.qty * e.x.unitCost;
+      p.bought += e.x.qty;
+    } else {
+      const avg = p.qty > 0 ? p.cost / p.qty : (e.x.unitCostFallback || 0);
+      const costOf = avg * e.x.qty;
+      const total = e.x.qty * e.x.unitPrice;
+      saleInfo[e.x.id] = { avg, cost: costOf, total, profit: total - costOf };
+      p.qty -= e.x.qty;
+      p.cost -= costOf;
+      if (p.qty <= 1e-9) { p.qty = Math.max(0, p.qty); if (p.qty === 0) p.cost = 0; }
+      p.sold += e.x.qty;
+    }
+  }
+  const debts = {};
+  for (const c of customers) debts[c.id] = { ...c, fiado: 0, paid: 0, balance: 0 };
+  for (const s of sales) if (s.type === "fiado" && s.customerId) {
+    const d = debts[s.customerId] || (debts[s.customerId] = { id: s.customerId, name: s.customerName || "Cliente", fiado: 0, paid: 0, balance: 0 });
+    d.fiado += s.qty * s.unitPrice;
+  }
+  for (const pay of payments) {
+    const d = debts[pay.customerId] || (debts[pay.customerId] = { id: pay.customerId, name: pay.customerName || "Cliente", fiado: 0, paid: 0, balance: 0 });
+    d.paid += pay.amount;
+  }
+  for (const d of Object.values(debts)) d.balance = r2(d.fiado - d.paid);
+  return { prod, saleInfo, debts };
+}
+
+export function totals(data, calc, period) {
+  let vendido = 0, contado = 0, fiado = 0, costo = 0, gastado = 0, cobrado = 0;
+  for (const s of data.sales) if (inPeriod(s.at, period)) {
+    const i = calc.saleInfo[s.id] || { total: 0, cost: 0 };
+    vendido += i.total; costo += i.cost;
+    if (s.type === "fiado") fiado += i.total; else contado += i.total;
+  }
+  for (const c of data.purchases) if (inPeriod(c.at, period)) gastado += c.qty * c.unitCost;
+  for (const p of data.payments) if (inPeriod(p.at, period)) cobrado += p.amount;
+  const porCobrar = Object.values(calc.debts).reduce((a, d) => a + Math.max(0, d.balance), 0);
+  const inventario = Object.values(calc.prod).reduce((a, p) => a + Math.max(0, p.cost), 0);
+  return { vendido, contado, fiado, costo, ganancia: vendido - costo, gastado, cobrado, porCobrar, inventario };
+}
+
+// ---------- estado ----------
+const S = {
+  fb: null, user: null, profile: null, isAdmin: false,
+  data: { products: [], purchases: [], sales: [], customers: [], payments: [] },
+  tasa: 0, period: "hoy", tab: "inicio", unsub: [], adminUsers: [], adminUnsub: null,
+  deferredPrompt: null,
+};
+const money = (n) => `${usd(n)}${S.tasa > 0 ? ` · ${bs(n * S.tasa)}` : ""}`;
+const bsOnly = (n) => (S.tasa > 0 ? bs(n * S.tasa) : "Pon la tasa para ver Bs");
+
+// ---------- instalar app ----------
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  S.deferredPrompt = e;
+  document.querySelectorAll("[data-install]").forEach((b) => b.classList.remove("hidden"));
+});
+window.addEventListener("appinstalled", () => { S.deferredPrompt = null; toast("¡App instalada! 🌸"); render(); });
+const isStandalone = () => window.matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent);
+async function doInstall() {
+  if (S.deferredPrompt) {
+    S.deferredPrompt.prompt();
+    await S.deferredPrompt.userChoice.catch(() => null);
+    S.deferredPrompt = null;
+    render();
+  } else if (isIOS()) {
+    alert("En iPhone: toca el botón Compartir (cuadrito con flecha) y luego «Agregar a pantalla de inicio».");
+  } else {
+    alert("Abre el menú de Chrome (⋮) y toca «Instalar app» o «Agregar a pantalla principal».");
+  }
+}
+function installBtn(cls = "btn sec install") {
+  if (isStandalone()) return "";
+  const hide = !S.deferredPrompt && !isIOS() ? "" : "";
+  return `<button class="${cls} ${hide}" data-install data-act="install">📲 Instalar app</button>`;
+}
+
+if ("serviceWorker" in navigator && location.protocol !== "file:") {
+  window.addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch(() => {}));
+}
+
+// ---------- arranque ----------
+const configured = firebaseConfig && firebaseConfig.apiKey && !/PEGA_AQUI/.test(firebaseConfig.apiKey) && firebaseConfig.projectId && !/PEGA_AQUI/.test(firebaseConfig.projectId);
+
+async function boot() {
+  if (!configured) return renderNotConfigured();
+  try {
+    const [appMod, authMod, fsMod] = await Promise.all([
+      import(`${SDK}/firebase-app.js`),
+      import(`${SDK}/firebase-auth.js`),
+      import(`${SDK}/firebase-firestore.js`),
+    ]);
+    const app = appMod.initializeApp(firebaseConfig);
+    const auth = authMod.getAuth(app);
+    auth.languageCode = "es";
+    let db;
+    try {
+      db = fsMod.initializeFirestore(app, { localCache: fsMod.persistentLocalCache({ tabManager: fsMod.persistentMultipleTabManager() }) });
+    } catch { db = fsMod.getFirestore(app); }
+    S.fb = { auth, db, A: authMod, F: fsMod };
+    authMod.onAuthStateChanged(auth, onUser);
+  } catch (e) {
+    console.error(e);
+    $app.innerHTML = `<div class="auth"><div class="card center-msg"><div class="em">📶</div><h2>No se pudo cargar</h2><p class="note">Revisa tu conexión a internet y vuelve a abrir la app.</p><button class="btn" onclick="location.reload()">Reintentar</button></div></div>`;
+  }
+}
+
+function stopListeners() {
+  S.unsub.forEach((u) => { try { u(); } catch {} });
+  S.unsub = [];
+  if (S.adminUnsub) { try { S.adminUnsub(); } catch {} S.adminUnsub = null; }
+}
+
+async function onUser(user) {
+  stopListeners();
+  S.user = user; S.profile = null; S.isAdmin = false;
+  S.data = { products: [], purchases: [], sales: [], customers: [], payments: [] };
+  if (!user) return renderAuth();
+  const { db, F } = S.fb;
+  const email = (user.email || "").toLowerCase();
+  const isOwner = email === OWNER_EMAIL;
+  const ref = F.doc(db, "users", user.uid);
+  try {
+    let snap = await F.getDoc(ref);
+    if (!snap.exists()) {
+      const name = S.pendingName || user.displayName || email.split("@")[0];
+      await F.setDoc(ref, { email, name, status: isOwner ? "aprobado" : "pendiente", createdAt: F.serverTimestamp(), lastLoginAt: F.serverTimestamp() });
+      snap = await F.getDoc(ref);
+    } else {
+      await F.updateDoc(ref, { lastLoginAt: F.serverTimestamp() }).catch(() => {});
+    }
+    S.profile = snap.data();
+  } catch (e) {
+    console.error(e);
+    $app.innerHTML = `<div class="auth"><div class="card center-msg"><div class="em">⚠️</div><h2>No se pudo leer tu cuenta</h2><p class="note">${esc(e.code || e.message)}<br>Si eres el dueño, revisa que pegaste las reglas de Firestore (INSTRUCCIONES.md).</p><button class="btn sec" data-act="logout">Salir</button></div></div>`;
+    bindCommon();
+    return;
+  }
+  // ¿es admin?
+  if (isOwner) S.isAdmin = true;
+  else {
+    try { const a = await F.getDoc(F.doc(db, "config", "admins")); S.isAdmin = a.exists(); } catch { S.isAdmin = false; }
+  }
+  // Escuchar cambios de mi perfil (si me aprueban o bloquean, se actualiza solo)
+  S.unsub.push(F.onSnapshot(ref, (s) => {
+    const before = S.profile?.status;
+    S.profile = s.data() || S.profile;
+    if (before !== S.profile?.status) { stopData(); startDataIfAllowed(); render(); }
+  }, () => {}));
+  startDataIfAllowed();
+  render();
+}
+
+let dataUnsub = [];
+function stopData() { dataUnsub.forEach((u) => { try { u(); } catch {} }); dataUnsub = []; }
+function canUse() { return S.profile?.status === "aprobado" || (S.user?.email || "").toLowerCase() === OWNER_EMAIL; }
+function startDataIfAllowed() {
+  stopData();
+  if (!canUse()) return;
+  const { db, F } = S.fb;
+  const uid = S.user.uid;
+  for (const col of ["products", "purchases", "sales", "customers", "payments"]) {
+    dataUnsub.push(F.onSnapshot(F.collection(db, "users", uid, col), (qs) => {
+      S.data[col] = qs.docs.map((d) => ({ id: d.id, ...d.data() }));
+      scheduleRender();
+    }, (e) => { console.error(col, e); toast("Sin permiso para leer datos: " + (e.code || "")); }));
+  }
+  dataUnsub.push(F.onSnapshot(F.doc(db, "users", uid, "settings", "main"), (s) => {
+    S.tasa = Number(s.data()?.tasa) || 0;
+    scheduleRender();
+  }, () => {}));
+}
+let rt = null;
+function scheduleRender() { clearTimeout(rt); rt = setTimeout(render, 30); }
+
+// ---------- pantallas ----------
+function renderNotConfigured() {
+  $app.innerHTML = `<div class="auth">
+    <div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1></div>
+    <div class="card"><h2>⚙️ Falta conectar Firebase</h2>
+    <p class="note">Abre el archivo <b>firebase-config.js</b> y pega ahí los datos de tu app web de Firebase (apiKey, authDomain, projectId…). Los pasos están en <b>INSTRUCCIONES.md</b>.</p></div></div>`;
+}
+
+let authMode = "login";
+function renderAuth(msg = "", ok = "") {
+  $app.innerHTML = `<div class="auth">
+    <div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1><p>Compras, ventas, fiados y ganancias 🌸</p></div>
+    <div class="card">
+      <div class="switch"><button data-mode="login" class="${authMode === "login" ? "on" : ""}">Entrar</button><button data-mode="signup" class="${authMode === "signup" ? "on" : ""}">Crear cuenta</button></div>
+      ${authMode === "signup" ? `<label class="f" for="a-name">Tu nombre</label><input id="a-name" class="in" autocomplete="name" placeholder="Ej: María">` : ""}
+      <label class="f" for="a-email">Correo</label><input id="a-email" class="in" type="email" autocomplete="email" inputmode="email" placeholder="tucorreo@gmail.com">
+      <label class="f" for="a-pass">Clave</label><input id="a-pass" class="in" type="password" autocomplete="${authMode === "signup" ? "new-password" : "current-password"}" placeholder="Mínimo 6 caracteres">
+      <div class="err" id="a-err">${esc(msg)}</div>${ok ? `<div class="okmsg">${esc(ok)}</div>` : ""}
+      <div class="gap"></div>
+      <button class="btn" id="a-go">${authMode === "signup" ? "Crear mi cuenta" : "Entrar"}</button>
+      ${authMode === "login" ? `<div style="text-align:center;margin-top:8px"><button class="link" id="a-reset">¿Olvidaste tu clave?</button></div>` : `<p class="note" style="margin-top:10px">Al crear tu cuenta, el administrador debe aprobarte antes de que puedas usar la app.</p>`}
+    </div>
+    ${installBtn()}
+  </div>`;
+  $app.querySelectorAll("[data-mode]").forEach((b) => b.onclick = () => { authMode = b.dataset.mode; renderAuth(); });
+  const { auth, A } = S.fb;
+  const errText = (e) => ({
+    "auth/invalid-email": "Ese correo no es válido.",
+    "auth/missing-password": "Escribe tu clave.",
+    "auth/weak-password": "La clave debe tener al menos 6 caracteres.",
+    "auth/email-already-in-use": "Ese correo ya tiene cuenta. Toca «Entrar».",
+    "auth/invalid-credential": "Correo o clave incorrectos.",
+    "auth/wrong-password": "Correo o clave incorrectos.",
+    "auth/user-not-found": "No hay cuenta con ese correo.",
+    "auth/too-many-requests": "Demasiados intentos. Espera un rato.",
+    "auth/network-request-failed": "Sin conexión a internet.",
+    "auth/operation-not-allowed": "El dueño debe activar «Correo/contraseña» en Firebase Authentication.",
+  }[e.code] || "Error: " + (e.code || e.message));
+  document.getElementById("a-go").onclick = async () => {
+    const email = document.getElementById("a-email").value.trim().toLowerCase();
+    const pass = document.getElementById("a-pass").value;
+    const btn = document.getElementById("a-go"); btn.disabled = true;
+    try {
+      if (authMode === "signup") {
+        const name = (document.getElementById("a-name")?.value || "").trim();
+        if (!name) throw { code: "x", message: "Escribe tu nombre." };
+        S.pendingName = name;
+        const cred = await A.createUserWithEmailAndPassword(auth, email, pass);
+        try { await A.updateProfile(cred.user, { displayName: name }); } catch {}
+      } else {
+        await A.signInWithEmailAndPassword(auth, email, pass);
+      }
+    } catch (e) {
+      btn.disabled = false;
+      document.getElementById("a-err").textContent = e.code === "x" ? e.message : errText(e);
+    }
+  };
+  const reset = document.getElementById("a-reset");
+  if (reset) reset.onclick = async () => {
+    const email = document.getElementById("a-email").value.trim();
+    if (!email) { document.getElementById("a-err").textContent = "Escribe tu correo arriba y toca otra vez «¿Olvidaste tu clave?»."; return; }
+    try { await A.sendPasswordResetEmail(auth, email); renderAuth("", "Te enviamos un correo para cambiar la clave (revisa también Spam)."); }
+    catch (e) { document.getElementById("a-err").textContent = errText(e); }
+  };
+  bindCommon();
+}
+
+function renderWaiting() {
+  const st = S.profile?.status;
+  const blocked = st === "bloqueado";
+  $app.innerHTML = `<div class="auth"><div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1></div>
+    <div class="card center-msg">
+      <div class="em">${blocked ? "🚫" : "⏳"}</div>
+      <h2>${blocked ? "Tu acceso está bloqueado" : "Esperando aprobación"}</h2>
+      <p class="note">${blocked ? "El administrador te quitó el acceso. Habla con él si crees que es un error." : `Hola ${esc(S.profile?.name || "")}, tu cuenta (<b>${esc(S.user.email)}</b>) ya está creada. Cuando el administrador te apruebe, esta pantalla se abrirá sola.`}</p>
+      ${S.isAdmin ? `<button class="btn" data-act="tab" data-tab="admin">Abrir panel de admin</button><div class="gap"></div>` : ""}
+      <button class="btn sec" data-act="logout">Salir</button>
+    </div>${installBtn()}</div>`;
+  bindCommon();
+}
+
+function render() {
+  if (!S.fb) return;
+  if (!S.user) return renderAuth();
+  if (!S.profile) return;
+  if (!canUse() && !(S.isAdmin && S.tab === "admin")) return renderWaiting();
+  const calc = compute(S.data);
+  const tabs = [
+    ["inicio", "🏠", "Inicio"], ["inventario", "🥐", "Inventario"], ["fiados", "📒", "Fiados"], ["historial", "🧾", "Historial"],
+    ...(S.isAdmin ? [["admin", "👑", "Admin"]] : []),
+  ];
+  let body = "";
+  if (S.tab === "inicio") body = viewInicio(calc);
+  else if (S.tab === "inventario") body = viewInventario(calc);
+  else if (S.tab === "fiados") body = viewFiados(calc);
+  else if (S.tab === "historial") body = viewHistorial(calc);
+  else if (S.tab === "admin" && S.isAdmin) body = viewAdmin();
+  $app.innerHTML = `<div class="wrap">
+    <div class="topbar"><div class="brand"><img src="icon-192.png" alt="">Cuentas de Ventas</div>
+      <div style="display:flex;align-items:center;gap:6px"><span class="who">${esc(S.profile?.name || S.user.email)}</span><button class="btn sec small" data-act="logout">Salir</button></div></div>
+    ${body}
+  </div>
+  <nav class="tabs">${tabs.map(([k, ic, l]) => `<button class="tab ${S.tab === k ? "on" : ""}" data-act="tab" data-tab="${k}"><span class="ic">${ic}</span>${l}</button>`).join("")}</nav>`;
+  bindCommon();
+  if (S.tab === "admin" && S.isAdmin) startAdmin(); else stopAdmin();
+}
+
+function viewInicio(calc) {
+  const t = totals(S.data, calc, S.period);
+  const per = { hoy: "Hoy", semana: "Esta semana", mes: "Este mes", todo: "Todo" };
+  return `
+  <div class="card hero">
+    <div class="chips">${Object.entries(per).map(([k, l]) => `<button class="chip ${S.period === k ? "on" : ""}" data-act="period" data-p="${k}">${l}</button>`).join("")}</div>
+    <div class="label">Ganancia · ${per[S.period]}</div>
+    <div class="big">${t.ganancia >= 0 ? "+" : "−"}${usd(Math.abs(t.ganancia))}</div>
+    <div class="sub">${S.tasa > 0 ? bs(t.ganancia * S.tasa) : "Pon la tasa para ver en Bs"}</div>
+    <div class="hero-row"><span>Tasa: <b>${S.tasa > 0 ? bs(S.tasa) + " por $" : "sin poner"}</b></span><button class="btn-ghost-w" data-act="tasa">${S.tasa > 0 ? "Cambiar tasa" : "Poner tasa"}</button></div>
+  </div>
+  <div class="actions">
+    <button class="act" data-act="compra"><span class="ic">🛒</span>Comprar</button>
+    <button class="act sell" data-act="venta" data-type="contado"><span class="ic">💵</span>Vender</button>
+    <button class="act fiar" data-act="venta" data-type="fiado"><span class="ic">📒</span>Fiar</button>
+    <button class="act" data-act="abono"><span class="ic">💰</span>Abono</button>
+  </div>
+  <div class="stats">
+    <div class="stat"><div class="k">Vendido</div><div class="v green">${usd(t.vendido)}</div><div class="v2">${bsOnly(t.vendido)}</div></div>
+    <div class="stat"><div class="k">Gastado en compras</div><div class="v">${usd(t.gastado)}</div><div class="v2">${bsOnly(t.gastado)}</div></div>
+    <div class="stat"><div class="k">Fiado en el período</div><div class="v red">${usd(t.fiado)}</div><div class="v2">${bsOnly(t.fiado)}</div></div>
+    <div class="stat"><div class="k">Cobrado (abonos)</div><div class="v green">${usd(t.cobrado)}</div><div class="v2">${bsOnly(t.cobrado)}</div></div>
+    <div class="stat"><div class="k">Te deben (total)</div><div class="v red">${usd(t.porCobrar)}</div><div class="v2">${bsOnly(t.porCobrar)}</div></div>
+    <div class="stat"><div class="k">Mercancía en inventario</div><div class="v">${usd(t.inventario)}</div><div class="v2">${bsOnly(t.inventario)}</div></div>
+  </div>
+  <div class="card"><h3>Últimos movimientos</h3>${historyList(calc, 6)}</div>
+  ${installBtn()}`;
+}
+
+function viewInventario(calc) {
+  const items = Object.values(calc.prod).sort((a, b) => a.name.localeCompare(b.name));
+  return `<div class="card"><h2>🥐 Inventario</h2>
+    ${items.length ? `<div class="list">${items.map((p) => `<div class="row"><div class="l"><div class="t">${esc(p.name)}</div>
+      <div class="s">Compraste ${qtyFmt(p.bought)} · vendiste ${qtyFmt(p.sold)} · costo prom. ${usd(p.qty > 0 ? p.cost / p.qty : 0)}</div></div>
+      <div class="r"><div class="a">${qtyFmt(p.qty)} quedan</div><div class="s">${money(Math.max(0, p.cost))}</div></div></div>`).join("")}</div>`
+      : `<div class="empty">Todavía no hay productos. Toca <b>Comprar</b> en Inicio para anotar tu primera compra.</div>`}
+  </div><button class="btn" data-act="compra">🛒 Anotar compra</button>`;
+}
+
+function viewFiados(calc) {
+  const list = Object.values(calc.debts).sort((a, b) => b.balance - a.balance);
+  const total = list.reduce((a, d) => a + Math.max(0, d.balance), 0);
+  return `<div class="card hero"><div class="label">Te deben en total</div><div class="big">${usd(total)}</div><div class="sub">${S.tasa > 0 ? bs(total * S.tasa) : ""}</div></div>
+  <div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><h2 style="margin:0">📒 Clientes</h2><button class="btn small" data-act="cliente">+ Persona</button></div>
+  ${list.length ? `<div class="list">${list.map((d) => `<div class="row tap ${d.balance > 0.004 ? "fiado" : "sale"}" data-act="cliente-ver" data-id="${esc(d.id)}">
+    <div class="l"><div class="t">${esc(d.name)}</div><div class="s">Fiado ${usd(d.fiado)} · pagó ${usd(d.paid)}</div></div>
+    <div class="r">${d.balance > 0.004 ? `<div class="a red">Debe ${usd(d.balance)}</div><div class="s">${S.tasa > 0 ? bs(d.balance * S.tasa) : ""}</div>` : `<span class="tag g">Al día</span>`}</div></div>`).join("")}</div>`
+    : `<div class="empty">Nadie te debe todavía. Cuando fíes, aparecerá aquí.</div>`}
+  </div>`;
+}
+
+function opsSorted() {
+  const d = S.data;
+  return [
+    ...d.purchases.map((x) => ({ k: "compra", x })),
+    ...d.sales.map((x) => ({ k: x.type === "fiado" ? "fiado" : "venta", x })),
+    ...d.payments.map((x) => ({ k: "abono", x })),
+  ].sort((a, b) => (b.x.at || 0) - (a.x.at || 0));
+}
+function opRow(o, calc, withDel) {
+  const x = o.x;
+  const del = withDel ? `<button class="del" data-act="borrar" data-k="${o.k}" data-id="${esc(x.id)}">borrar</button>` : "";
+  if (o.k === "compra") {
+    const tot = x.qty * x.unitCost;
+    return `<div class="row buy"><div class="l"><div class="t"><span class="tag p">COMPRA</span>${esc(x.productName)}</div><div class="s">${qtyFmt(x.qty)} × ${usd(x.unitCost)} · ${whenFmt(x.at)} ${del}</div></div>
+      <div class="r"><div class="a">−${usd(tot)}</div><div class="s">${S.tasa > 0 ? bs(tot * S.tasa) : ""}</div></div></div>`;
+  }
+  if (o.k === "abono") {
+    return `<div class="row pay"><div class="l"><div class="t"><span class="tag v">ABONO</span>${esc(x.customerName)}</div><div class="s">${x.full ? "Pagó todo · " : ""}${whenFmt(x.at)} ${del}</div></div>
+      <div class="r"><div class="a green">+${usd(x.amount)}</div><div class="s">${S.tasa > 0 ? bs(x.amount * S.tasa) : ""}</div></div></div>`;
+  }
+  const i = calc.saleInfo[x.id] || { total: x.qty * x.unitPrice, profit: 0 };
+  const fi = o.k === "fiado";
+  return `<div class="row ${fi ? "fiado" : "sale"}"><div class="l"><div class="t"><span class="tag ${fi ? "r" : "g"}">${fi ? "FIADO" : "VENTA"}</span>${esc(x.productName)}</div>
+    <div class="s">${qtyFmt(x.qty)} × ${usd(x.unitPrice)}${fi ? " · a " + esc(x.customerName) : ""} · ${whenFmt(x.at)} ${del}</div></div>
+    <div class="r"><div class="a">${usd(i.total)}</div><div class="s ${i.profit >= 0 ? "green" : "red"}">Ganancia ${i.profit >= 0 ? "+" : "−"}${usd(Math.abs(i.profit))}</div></div></div>`;
+}
+function historyList(calc, limit, withDel = false) {
+  const ops = opsSorted().slice(0, limit || undefined);
+  return ops.length ? `<div class="list">${ops.map((o) => opRow(o, calc, withDel)).join("")}</div>` : `<div class="empty">Aún no hay movimientos.</div>`;
+}
+function viewHistorial(calc) {
+  return `<div class="card"><h2>🧾 Historial</h2><p class="note" style="margin-top:-4px">Si te equivocaste, toca «borrar» y anótalo de nuevo.</p>${historyList(calc, 0, true)}</div>`;
+}
+
+// ---------- admin ----------
+function viewAdmin() {
+  const u = [...S.adminUsers].sort((a, b) => (tsToMs(b.createdAt) || 0) - (tsToMs(a.createdAt) || 0));
+  const pend = u.filter((x) => x.status === "pendiente").length;
+  const d = (v) => { const ms = tsToMs(v); return ms ? whenFmt(ms) : "—"; };
+  return `<div class="card hero"><div class="label">Panel de administrador</div><div class="big">${u.length} usuario${u.length === 1 ? "" : "s"}</div><div class="sub">${pend} esperando aprobación</div></div>
+  <div class="card"><h2>👑 Quién entra a tu app</h2>
+  ${u.length ? `<div class="list">${u.map((x) => {
+    const me = x.id === S.user.uid;
+    const st = x.status || "pendiente";
+    let btns = "";
+    if (!me) {
+      if (st === "pendiente") btns = `<button class="btn green-b small" data-act="st" data-id="${esc(x.id)}" data-st="aprobado">Aprobar</button><button class="btn red-b small" data-act="st" data-id="${esc(x.id)}" data-st="bloqueado">Bloquear</button>`;
+      else if (st === "aprobado") btns = `<button class="btn red-b small" data-act="st" data-id="${esc(x.id)}" data-st="bloqueado">Bloquear</button>`;
+      else btns = `<button class="btn green-b small" data-act="st" data-id="${esc(x.id)}" data-st="aprobado">Volver a aprobar</button>`;
+    } else if (st !== "aprobado") {
+      btns = `<button class="btn green-b small" data-act="st" data-id="${esc(x.id)}" data-st="aprobado">Aprobarme</button>`;
+    }
+    return `<div class="row admin-user"><div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+      <div class="l"><div class="t">${esc(x.name || "(sin nombre)")} ${me ? '<span class="tag p">TÚ</span>' : ""}</div><div class="s" style="word-break:break-all">${esc(x.email || "")}</div></div>
+      <span class="status-pill st-${esc(st)}">${esc(st)}</span></div>
+      <div class="s">Registrado: ${d(x.createdAt)} · Último ingreso: ${d(x.lastLoginAt)}</div>
+      ${btns ? `<div class="btns">${btns}</div>` : ""}</div>`;
+  }).join("")}</div>` : `<div class="empty">Cargando usuarios…</div>`}
+  <p class="note" style="margin-top:10px">Cada persona ve solo sus propias cuentas. Si bloqueas a alguien, no podrá abrir sus datos hasta que lo vuelvas a aprobar.</p></div>`;
+}
+function startAdmin() {
+  if (S.adminUnsub) return;
+  const { db, F } = S.fb;
+  S.adminUnsub = F.onSnapshot(F.collection(db, "users"), (qs) => {
+    S.adminUsers = qs.docs.map((d) => ({ id: d.id, ...d.data() }));
+    if (S.tab === "admin") scheduleRender();
+  }, (e) => { console.error(e); toast("No se pudo leer la lista de usuarios: " + (e.code || "")); });
+}
+function stopAdmin() { if (S.adminUnsub) { try { S.adminUnsub(); } catch {} S.adminUnsub = null; } }
+
+// ---------- formularios ----------
+function numField(id, label, placeholder = "", value = "") {
+  return `<label class="f" for="${id}">${label}</label><div class="numwrap"><input id="${id}" class="in" type="text" inputmode="decimal" autocomplete="off" placeholder="${esc(placeholder)}" value="${esc(value)}"><button type="button" class="comma" data-comma="${id}" aria-label="Poner coma">,</button></div>`;
+}
+function openSheet(title, inner) {
+  $modal.innerHTML = `<div class="overlay" id="ov"><div class="sheet" role="dialog" aria-modal="true"><button class="x" data-close aria-label="Cerrar">✕</button><h2>${title}</h2>${inner}</div></div>`;
+  const ov = document.getElementById("ov");
+  ov.addEventListener("click", (e) => { if (e.target === ov || e.target.closest("[data-close]")) closeSheet(); });
+  ov.querySelectorAll("[data-comma]").forEach((b) => {
+    b.addEventListener("mousedown", (e) => e.preventDefault());
+    b.addEventListener("click", () => {
+      const inp = document.getElementById(b.dataset.comma);
+      const s = inp.selectionStart ?? inp.value.length, en = inp.selectionEnd ?? inp.value.length;
+      inp.value = inp.value.slice(0, s) + "," + inp.value.slice(en);
+      inp.focus();
+      try { inp.setSelectionRange(s + 1, s + 1); } catch {}
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  });
+  return ov;
+}
+function closeSheet() { $modal.innerHTML = ""; }
+const val = (id) => document.getElementById(id)?.value ?? "";
+const userCol = (col) => S.fb.F.collection(S.fb.db, "users", S.user.uid, col);
+
+function productOptions(selId) {
+  const ps = [...S.data.products].sort((a, b) => a.name.localeCompare(b.name));
+  return ps.map((p) => `<option value="${esc(p.id)}" ${p.id === selId ? "selected" : ""}>${esc(p.name)}</option>`).join("") + `<option value="__new">+ Producto nuevo…</option>`;
+}
+async function ensureProduct(selId, newName) {
+  if (selId && selId !== "__new") return S.data.products.find((p) => p.id === selId);
+  const name = newName.trim();
+  if (!name) throw new Error("Escribe el nombre del producto.");
+  const exist = S.data.products.find((p) => p.name.toLowerCase() === name.toLowerCase());
+  if (exist) return exist;
+  const ref = await S.fb.F.addDoc(userCol("products"), { name, createdAt: S.fb.F.serverTimestamp() });
+  return { id: ref.id, name };
+}
+function wireProductSelect() {
+  const sel = document.getElementById("f-prod"), nw = document.getElementById("f-newwrap");
+  const upd = () => nw.classList.toggle("hidden", sel.value !== "__new");
+  sel.onchange = () => { upd(); document.getElementById("f-prod").dispatchEvent(new Event("input", { bubbles: true })); };
+  upd();
+}
+
+function sheetTasa() {
+  openSheet("Tasa del dólar", `<p class="note">¿A cuántos bolívares está el dólar? Se usa para mostrar todo en Bs.</p>
+    ${numField("f-tasa", "Bs por cada $1", "Ej: 365,5", S.tasa ? fmt(S.tasa, 2) : "")}
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar tasa</button>`);
+  document.getElementById("f-ok").onclick = async () => {
+    const t = parseNum(val("f-tasa"), { thousandsDot: true });
+    if (!(t > 0)) return (document.getElementById("f-err").textContent = "Escribe una tasa válida.");
+    try {
+      await S.fb.F.setDoc(S.fb.F.doc(S.fb.db, "users", S.user.uid, "settings", "main"), { tasa: t, updatedAt: S.fb.F.serverTimestamp() }, { merge: true });
+      S.tasa = t; closeSheet(); toast("Tasa guardada"); render();
+    } catch (e) { document.getElementById("f-err").textContent = "No se pudo guardar: " + (e.code || e.message); }
+  };
+}
+
+function sheetCompra() {
+  const hasP = S.data.products.length > 0;
+  openSheet("🛒 Anotar compra", `
+    <label class="f" for="f-prod">Producto</label><select id="f-prod" class="in">${hasP ? productOptions() : `<option value="__new">+ Producto nuevo…</option>`}</select>
+    <div id="f-newwrap"><label class="f" for="f-new">Nombre del producto</label><input id="f-new" class="in" placeholder="Ej: Palmeritas"></div>
+    <div class="two"><div>${numField("f-qty", "Cantidad", "Ej: 20")}</div><div>${numField("f-cost", "Costo c/u ($)", "Ej: 1,10")}</div></div>
+    <div class="preview" id="f-prev">Escribe cantidad y costo para ver el total.</div>
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar compra</button>`);
+  wireProductSelect();
+  const prev = () => {
+    const q = parseNum(val("f-qty")), c = parseNum(val("f-cost"));
+    document.getElementById("f-prev").innerHTML = q > 0 && c >= 0 ? `Gastas: <b>${qtyFmt(q)} × ${usd(c)} = ${usd(q * c)}</b><br>En bolívares: <b>${bsOnly(q * c)}</b>` : "Escribe cantidad y costo para ver el total.";
+  };
+  document.getElementById("ov").addEventListener("input", prev);
+  document.getElementById("f-ok").onclick = async () => {
+    const err = document.getElementById("f-err"); err.textContent = "";
+    const q = parseNum(val("f-qty")), c = parseNum(val("f-cost"));
+    if (!(q > 0)) return (err.textContent = "Escribe la cantidad.");
+    if (!(c >= 0) || Number.isNaN(c)) return (err.textContent = "Escribe el costo de cada uno.");
+    const btn = document.getElementById("f-ok"); btn.disabled = true;
+    try {
+      const p = await ensureProduct(val("f-prod"), val("f-new"));
+      await S.fb.F.addDoc(userCol("purchases"), { productId: p.id, productName: p.name, qty: q, unitCost: c, tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() });
+      closeSheet(); toast(`Compra guardada: ${usd(q * c)}`);
+    } catch (e) { btn.disabled = false; err.textContent = e.message || String(e); }
+  };
+}
+
+function customerOptions(selId) {
+  const cs = [...S.data.customers].sort((a, b) => a.name.localeCompare(b.name));
+  return cs.map((c) => `<option value="${esc(c.id)}" ${c.id === selId ? "selected" : ""}>${esc(c.name)}</option>`).join("") + `<option value="__new">+ Persona nueva…</option>`;
+}
+async function ensureCustomer(selId, newName) {
+  if (selId && selId !== "__new") return S.data.customers.find((c) => c.id === selId);
+  const name = newName.trim();
+  if (!name) throw new Error("Escribe el nombre de la persona.");
+  const exist = S.data.customers.find((c) => c.name.toLowerCase() === name.toLowerCase());
+  if (exist) return exist;
+  const ref = await S.fb.F.addDoc(userCol("customers"), { name, createdAt: S.fb.F.serverTimestamp() });
+  return { id: ref.id, name };
+}
+
+function sheetVenta(type = "contado", custId) {
+  if (!S.data.products.length) { toast("Primero anota una compra para tener productos"); return sheetCompra(); }
+  const calc = compute(S.data);
+  openSheet(type === "fiado" ? "📒 Fiar" : "💵 Vender", `
+    <div class="seg"><button data-ty="contado" class="g ${type === "contado" ? "on" : ""}">Contado</button><button data-ty="fiado" class="r ${type === "fiado" ? "on" : ""}">Fiado</button></div>
+    <label class="f" for="f-prod">Producto</label><select id="f-prod" class="in">${productOptions(S.data.products[0]?.id)}</select>
+    <div id="f-newwrap" class="hidden"><label class="f" for="f-new">Nombre del producto</label><input id="f-new" class="in"></div>
+    <div id="f-stock" class="note" style="margin-top:4px"></div>
+    <div class="two"><div>${numField("f-qty", "Cantidad", "Ej: 20")}</div><div>${numField("f-price", "Precio c/u ($)", "Ej: 2,50")}</div></div>
+    <div id="f-custwrap" class="${type === "fiado" ? "" : "hidden"}">
+      <label class="f" for="f-cust">¿A quién le fías?</label><select id="f-cust" class="in">${customerOptions(custId)}</select>
+      <div id="f-cnewwrap"><label class="f" for="f-cnew">Nombre</label><input id="f-cnew" class="in" placeholder="Ej: Sra. Carmen"></div>
+    </div>
+    <div class="preview" id="f-prev"></div>
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar</button>`);
+  let ty = type;
+  wireProductSelect();
+  const cs = document.getElementById("f-cust"), cw = document.getElementById("f-cnewwrap");
+  const updC = () => cw.classList.toggle("hidden", cs.value !== "__new");
+  cs.onchange = updC; updC();
+  document.querySelectorAll("[data-ty]").forEach((b) => b.onclick = () => {
+    ty = b.dataset.ty;
+    document.querySelectorAll("[data-ty]").forEach((x) => x.classList.toggle("on", x === b));
+    document.getElementById("f-custwrap").classList.toggle("hidden", ty !== "fiado");
+    document.querySelector(".sheet h2").textContent = ty === "fiado" ? "📒 Fiar" : "💵 Vender";
+    prev();
+  });
+  const prev = () => {
+    const pid = val("f-prod"); const p = calc.prod[pid];
+    const avg = p && p.qty > 0 ? p.cost / p.qty : 0;
+    document.getElementById("f-stock").textContent = p ? `Quedan ${qtyFmt(p.qty)} · costo promedio ${usd(avg)} c/u` : "";
+    const q = parseNum(val("f-qty")), pr = parseNum(val("f-price"));
+    if (!(q > 0 && pr >= 0)) { document.getElementById("f-prev").innerHTML = "Escribe cantidad y precio para ver la cuenta."; return; }
+    const tot = q * pr, cost = q * avg, g = tot - cost;
+    document.getElementById("f-prev").innerHTML = `${ty === "fiado" ? "Fías" : "Vendes"}: <b>${qtyFmt(q)} × ${usd(pr)} = ${usd(tot)}</b> · ${bsOnly(tot)}<br>Te costaron: <b>${usd(cost)}</b> · ${bsOnly(cost)}<br>Ganancia: <b class="${g >= 0 ? "green" : "red"}">${g >= 0 ? "+" : "−"}${usd(Math.abs(g))}</b> · ${bsOnly(g)}${p && q > p.qty + 1e-9 ? `<br><span class="red">Ojo: solo te quedan ${qtyFmt(p.qty)}.</span>` : ""}`;
+  };
+  document.getElementById("ov").addEventListener("input", prev);
+  prev();
+  document.getElementById("f-ok").onclick = async () => {
+    const err = document.getElementById("f-err"); err.textContent = "";
+    const q = parseNum(val("f-qty")), pr = parseNum(val("f-price"));
+    if (!(q > 0)) return (err.textContent = "Escribe la cantidad.");
+    if (!(pr >= 0) || Number.isNaN(pr)) return (err.textContent = "Escribe el precio de cada uno.");
+    const btn = document.getElementById("f-ok"); btn.disabled = true;
+    try {
+      const p = await ensureProduct(val("f-prod"), val("f-new"));
+      const docData = { productId: p.id, productName: p.name, qty: q, unitPrice: pr, type: ty, tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() };
+      if (ty === "fiado") { const c = await ensureCustomer(val("f-cust"), val("f-cnew")); docData.customerId = c.id; docData.customerName = c.name; }
+      await S.fb.F.addDoc(userCol("sales"), docData);
+      closeSheet(); toast(ty === "fiado" ? `Fiado anotado: ${usd(q * pr)}` : `Venta guardada: ${usd(q * pr)}`);
+    } catch (e) { btn.disabled = false; err.textContent = e.message || String(e); }
+  };
+}
+
+function sheetAbono(custId) {
+  const calc = compute(S.data);
+  const deb = Object.values(calc.debts).filter((d) => d.balance > 0.004).sort((a, b) => a.name.localeCompare(b.name));
+  if (!deb.length) { toast("Nadie te debe ahora mismo"); return; }
+  const sel = custId && deb.find((d) => d.id === custId) ? custId : deb[0].id;
+  openSheet("💰 Anotar abono", `
+    <label class="f" for="f-cust">¿Quién pagó?</label><select id="f-cust" class="in">${deb.map((d) => `<option value="${esc(d.id)}" ${d.id === sel ? "selected" : ""}>${esc(d.name)} — debe ${usd(d.balance)}</option>`).join("")}</select>
+    ${numField("f-amt", "Monto que pagó ($)", "Ej: 20")}
+    <div style="margin-top:8px"><button class="btn sec small" id="f-all">Pagó todo</button></div>
+    <div class="preview" id="f-prev"></div>
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar abono</button>`);
+  const prev = () => {
+    const d = calc.debts[val("f-cust")]; const a = parseNum(val("f-amt"));
+    const rest = d ? d.balance - (a > 0 ? a : 0) : 0;
+    document.getElementById("f-prev").innerHTML = d ? `Debe: <b>${usd(d.balance)}</b> · ${bsOnly(d.balance)}${a > 0 ? `<br>Después del abono queda: <b class="${rest > 0.004 ? "red" : "green"}">${rest > 0.004 ? usd(rest) : "¡Al día! ✅"}</b>${rest > 0.004 ? " · " + bsOnly(rest) : ""}` : ""}` : "";
+  };
+  document.getElementById("ov").addEventListener("input", prev);
+  document.getElementById("f-cust").onchange = prev;
+  document.getElementById("f-all").onclick = () => { const d = calc.debts[val("f-cust")]; document.getElementById("f-amt").value = fmt(d.balance); prev(); };
+  prev();
+  document.getElementById("f-ok").onclick = async () => {
+    const err = document.getElementById("f-err"); err.textContent = "";
+    const d = calc.debts[val("f-cust")]; const a = parseNum(val("f-amt"));
+    if (!(a > 0)) return (err.textContent = "Escribe cuánto pagó.");
+    if (a > d.balance + 0.004) return (err.textContent = `Debe solo ${usd(d.balance)}.`);
+    const btn = document.getElementById("f-ok"); btn.disabled = true;
+    try {
+      await S.fb.F.addDoc(userCol("payments"), { customerId: d.id, customerName: d.name, amount: r2(a), full: Math.abs(a - d.balance) < 0.005, tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() });
+      closeSheet(); toast(Math.abs(a - d.balance) < 0.005 ? `${d.name} quedó al día ✅` : `Abono guardado: ${usd(a)}`);
+    } catch (e) { btn.disabled = false; err.textContent = e.message || String(e); }
+  };
+}
+
+function sheetCliente() {
+  openSheet("+ Persona", `<label class="f" for="f-cnew">Nombre</label><input id="f-cnew" class="in" placeholder="Ej: Sra. Carmen">
+    <label class="f" for="f-tel">Teléfono (opcional)</label><input id="f-tel" class="in" inputmode="tel" placeholder="0414-0000000">
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar</button>`);
+  document.getElementById("f-ok").onclick = async () => {
+    const name = val("f-cnew").trim(); if (!name) return (document.getElementById("f-err").textContent = "Escribe el nombre.");
+    try { await S.fb.F.addDoc(userCol("customers"), { name, phone: val("f-tel").trim(), createdAt: S.fb.F.serverTimestamp() }); closeSheet(); toast("Persona guardada"); }
+    catch (e) { document.getElementById("f-err").textContent = e.code || e.message; }
+  };
+}
+
+function sheetClienteVer(id) {
+  const calc = compute(S.data); const d = calc.debts[id]; if (!d) return;
+  const ops = opsSorted().filter((o) => (o.k === "fiado" && o.x.customerId === id) || (o.k === "abono" && o.x.customerId === id));
+  const c = S.data.customers.find((x) => x.id === id);
+  openSheet(esc(d.name), `${c?.phone ? `<p class="note">📞 ${esc(c.phone)}</p>` : ""}
+    <div class="stats" style="margin-top:8px"><div class="stat"><div class="k">Debe</div><div class="v ${d.balance > 0.004 ? "red" : "green"}">${usd(Math.max(0, d.balance))}</div><div class="v2">${bsOnly(Math.max(0, d.balance))}</div></div>
+    <div class="stat"><div class="k">Pagó en total</div><div class="v green">${usd(d.paid)}</div><div class="v2">de ${usd(d.fiado)} fiado</div></div></div>
+    <div class="two"><button class="btn red-b" id="c-fiar">📒 Fiarle</button><button class="btn green-b" id="c-abono" ${d.balance > 0.004 ? "" : "disabled"}>💰 Abono</button></div>
+    <div class="gap"></div>${ops.length ? `<div class="list">${ops.map((o) => opRow(o, calc, false)).join("")}</div>` : `<div class="empty">Sin movimientos.</div>`}`);
+  document.getElementById("c-fiar").onclick = () => sheetVenta("fiado", id);
+  document.getElementById("c-abono").onclick = () => sheetAbono(id);
+}
+
+// ---------- eventos ----------
+function bindCommon() {
+  document.querySelectorAll("[data-act]").forEach((el) => {
+    el.onclick = async () => {
+      const a = el.dataset.act;
+      if (a === "logout") { stopListeners(); stopData(); S.tab = "inicio"; await S.fb.A.signOut(S.fb.auth); }
+      else if (a === "install") doInstall();
+      else if (a === "tab") { S.tab = el.dataset.tab; render(); window.scrollTo(0, 0); }
+      else if (a === "period") { S.period = el.dataset.p; render(); }
+      else if (a === "tasa") sheetTasa();
+      else if (a === "compra") sheetCompra();
+      else if (a === "venta") sheetVenta(el.dataset.type);
+      else if (a === "abono") sheetAbono();
+      else if (a === "cliente") sheetCliente();
+      else if (a === "cliente-ver") sheetClienteVer(el.dataset.id);
+      else if (a === "borrar") {
+        const col = { compra: "purchases", venta: "sales", fiado: "sales", abono: "payments" }[el.dataset.k];
+        if (!confirm("¿Borrar este movimiento? Las cuentas se recalculan.")) return;
+        try { await S.fb.F.deleteDoc(S.fb.F.doc(S.fb.db, "users", S.user.uid, col, el.dataset.id)); toast("Borrado"); }
+        catch (e) { toast("No se pudo borrar: " + (e.code || "")); }
+      } else if (a === "st") {
+        const st = el.dataset.st;
+        if (st === "bloqueado" && !confirm("¿Bloquear a esta persona? No podrá usar la app hasta que la vuelvas a aprobar.")) return;
+        try { await S.fb.F.updateDoc(S.fb.F.doc(S.fb.db, "users", el.dataset.id), { status: st, statusChangedAt: S.fb.F.serverTimestamp() }); toast(st === "aprobado" ? "Aprobado ✅" : "Bloqueado 🚫"); }
+        catch (e) { toast("No se pudo cambiar: " + (e.code || "")); }
+      }
+    };
+  });
+  if (!S.deferredPrompt && !isIOS()) {
+    // Android sin el aviso todavía: el botón igual explica cómo instalar desde el menú.
+  }
+}
+
+boot();
