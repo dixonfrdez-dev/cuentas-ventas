@@ -172,3 +172,11 @@ label.f { display: block; font-size: .82rem; font-weight: 700; color: var(--mute
 .admin-user { flex-direction: column; align-items: stretch; }
 .admin-user .btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 .note { font-size: .8rem; color: var(--muted); }
+
+/* Tasa automática */
+.rate-line { min-width: 0; flex: 1 1 160px; line-height: 1.35; }
+.rate-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.btn-ghost-w[disabled] { opacity: .6; }
+.src-opts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0 12px; }
+.chip-opt { border: 1px solid var(--border); background: var(--surface-2); color: var(--text); border-radius: 14px; padding: 10px 8px; font-weight: 600; font-size: .88rem; }
+.chip-opt.on { background: linear-gradient(135deg, var(--accent-2), var(--accent)); color: var(--on-accent); border-color: transparent; }

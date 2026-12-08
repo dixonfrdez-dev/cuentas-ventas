@@ -1,5 +1,5 @@
 // Service worker: guarda la "cáscara" de la app para que abra rápido y sin internet.
-const CACHE = "cuentas-ventas-v1";
+const CACHE = "cuentas-ventas-v2";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./app.js", "./firebase-config.js", "./manifest.json",
   "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png",
@@ -14,6 +14,7 @@ self.addEventListener("fetch", (e) => {
   const req = e.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
+  if (url.hostname.endsWith("dolarapi.com")) return; // tasas: siempre directo a la red, nunca de la caché
   const sameOrigin = url.origin === self.location.origin;
   const sdk = url.hostname === "www.gstatic.com" && url.pathname.startsWith("/firebasejs/");
   if (!sameOrigin && !sdk) return; // Firestore/Auth van directo a la red

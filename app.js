@@ -121,11 +121,86 @@ export function totals(data, calc, period) {
 const S = {
   fb: null, user: null, profile: null, isAdmin: false,
   data: { products: [], purchases: [], sales: [], customers: [], payments: [] },
-  tasa: 0, period: "hoy", tab: "inicio", unsub: [], adminUsers: [], adminUnsub: null,
+  tasa: 0, rateSource: "manual", rateDate: null, manualTasa: 0, rateErr: false, rateLoading: false, period: "hoy", tab: "inicio", unsub: [], adminUsers: [], adminUnsub: null,
   deferredPrompt: null,
 };
 const money = (n) => `${usd(n)}${S.tasa > 0 ? ` · ${bs(n * S.tasa)}` : ""}`;
 const bsOnly = (n) => (S.tasa > 0 ? bs(n * S.tasa) : "Pon la tasa para ver Bs");
+// Bs de un registro: usa la tasa guardada en ese registro (histórica); si no tiene, la actual.
+const recTasa = (x) => (Number(x?.tasa) > 0 ? Number(x.tasa) : S.tasa);
+const bsRec = (n, x) => (recTasa(x) > 0 ? bs(n * recTasa(x)) : "");
+
+// ---------- tasa automática ----------
+export const RATE_SOURCES = {
+  manual: { label: "Manual", short: "Tasa manual" },
+  bcv_usd: { label: "Dólar BCV", short: "Dólar BCV", url: "https://ve.dolarapi.com/v1/dolares", fuente: "oficial" },
+  bcv_eur: { label: "Euro BCV", short: "Tasa Euro BCV", url: "https://ve.dolarapi.com/v1/euros", fuente: "oficial" },
+  paralelo: { label: "USDT / paralelo", short: "USDT / paralelo", url: "https://ve.dolarapi.com/v1/dolares", fuente: "paralelo" },
+};
+/** Saca el promedio de la fuente pedida de la respuesta de dolarapi. */
+export function pickRate(json, sourceKey) {
+  const src = RATE_SOURCES[sourceKey];
+  if (!src || !src.url || !Array.isArray(json)) return null;
+  const it = json.find((x) => x && x.fuente === src.fuente);
+  const v = Number(it?.promedio);
+  if (!(v > 0)) return null;
+  return { tasa: Math.round(v * 10000) / 10000, fecha: it.fechaActualizacion || null };
+}
+export async function fetchRate(sourceKey, fetchImpl = fetch) {
+  const src = RATE_SOURCES[sourceKey];
+  if (!src || !src.url) return null;
+  const res = await fetchImpl(src.url + "?t=" + Date.now(), { cache: "no-store" });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const r = pickRate(await res.json(), sourceKey);
+  if (!r) throw new Error("sin datos");
+  return r;
+}
+const dateShort = (iso) => {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return "";
+  return new Intl.DateTimeFormat("es-VE", { timeZone: TZ, day: "2-digit", month: "short" }).format(d).replace(/\.$/, "").replace(" ", "-");
+};
+const settingsRef = () => S.fb.F.doc(S.fb.db, "users", S.user.uid, "settings", "main");
+let rateBusy = false, rateTimer = null;
+async function refreshRate({ manualClick = false } = {}) {
+  if (!S.user || !S.fb || S.rateSource === "manual" || rateBusy) return;
+  rateBusy = true; S.rateLoading = true; if (manualClick) render();
+  const key = S.rateSource;
+  try {
+    const r = await fetchRate(key);
+    if (S.rateSource !== key) return;
+    S.rateErr = false;
+    const changed = Math.abs(r.tasa - S.tasa) > 0.00005 || r.fecha !== S.rateDate;
+    S.tasa = r.tasa; S.rateDate = r.fecha;
+    if (changed) {
+      await S.fb.F.setDoc(settingsRef(), { tasa: r.tasa, rateSource: key, rateDate: r.fecha, rateFetchedAt: Date.now(), updatedAt: S.fb.F.serverTimestamp() }, { merge: true }).catch(() => {});
+    }
+    if (manualClick) toast("Tasa actualizada: " + bs(r.tasa));
+  } catch (e) {
+    S.rateErr = true;
+    if (manualClick) toast("Sin conexión, usando la última tasa");
+  } finally {
+    rateBusy = false; S.rateLoading = false; scheduleRender();
+  }
+}
+function startRateTimer() {
+  clearInterval(rateTimer);
+  rateTimer = setInterval(() => refreshRate(), 30 * 60 * 1000);
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refreshRate(); });
+window.addEventListener("online", () => refreshRate());
+function rateLine() {
+  const src = RATE_SOURCES[S.rateSource] || RATE_SOURCES.manual;
+  if (!(S.tasa > 0)) return `${src.short}: <b>sin poner</b>`;
+  let t = `${esc(src.short)} · <b>${bs(S.tasa)}</b>`;
+  if (S.rateSource !== "manual") {
+    if (S.rateLoading) t += " · actualizando…";
+    else if (S.rateErr) t += " · sin conexión, usando la última tasa";
+    else if (S.rateDate) t += ` · actualizada ${dateShort(S.rateDate)}`;
+  }
+  return t;
+}
 
 // ---------- instalar app ----------
 window.addEventListener("beforeinstallprompt", (e) => {
@@ -231,8 +306,9 @@ async function onUser(user) {
 }
 
 let dataUnsub = [];
-function stopData() { dataUnsub.forEach((u) => { try { u(); } catch {} }); dataUnsub = []; }
+function stopData() { dataUnsub.forEach((u) => { try { u(); } catch {} }); dataUnsub = []; clearInterval(rateTimer); }
 function canUse() { return S.profile?.status === "aprobado" || (S.user?.email || "").toLowerCase() === OWNER_EMAIL; }
+let rateInit = false;
 function startDataIfAllowed() {
   stopData();
   if (!canUse()) return;
@@ -245,9 +321,18 @@ function startDataIfAllowed() {
     }, (e) => { console.error(col, e); toast("Sin permiso para leer datos: " + (e.code || "")); }));
   }
   dataUnsub.push(F.onSnapshot(F.doc(db, "users", uid, "settings", "main"), (s) => {
-    S.tasa = Number(s.data()?.tasa) || 0;
+    const d = s.data() || {};
+    const prevSrc = S.rateSource;
+    S.tasa = Number(d.tasa) || 0;
+    S.rateSource = RATE_SOURCES[d.rateSource] ? d.rateSource : "manual";
+    S.rateDate = d.rateDate || null;
+    S.manualTasa = Number(d.manualTasa) || (S.rateSource === "manual" ? S.tasa : 0);
+    if (S.rateSource !== "manual" && (!rateInit || prevSrc !== S.rateSource)) refreshRate();
+    rateInit = true;
     scheduleRender();
   }, () => {}));
+  rateInit = false;
+  startRateTimer();
 }
 let rt = null;
 function scheduleRender() { clearTimeout(rt); rt = setTimeout(render, 30); }
@@ -368,7 +453,7 @@ function viewInicio(calc) {
     <div class="label">Ganancia · ${per[S.period]}</div>
     <div class="big">${t.ganancia >= 0 ? "+" : "−"}${usd(Math.abs(t.ganancia))}</div>
     <div class="sub">${S.tasa > 0 ? bs(t.ganancia * S.tasa) : "Pon la tasa para ver en Bs"}</div>
-    <div class="hero-row"><span>Tasa: <b>${S.tasa > 0 ? bs(S.tasa) + " por $" : "sin poner"}</b></span><button class="btn-ghost-w" data-act="tasa">${S.tasa > 0 ? "Cambiar tasa" : "Poner tasa"}</button></div>
+    <div class="hero-row"><span class="rate-line">${rateLine()}</span><span class="rate-btns">${S.rateSource !== "manual" ? `<button class="btn-ghost-w" data-act="rate-refresh" ${S.rateLoading ? "disabled" : ""}>↻ Actualizar</button>` : ""}<button class="btn-ghost-w" data-act="tasa">${S.tasa > 0 ? "Cambiar tasa" : "Poner tasa"}</button></span></div>
   </div>
   <div class="actions">
     <button class="act" data-act="compra"><span class="ic">🛒</span>Comprar</button>
@@ -424,11 +509,11 @@ function opRow(o, calc, withDel) {
   if (o.k === "compra") {
     const tot = x.qty * x.unitCost;
     return `<div class="row buy"><div class="l"><div class="t"><span class="tag p">COMPRA</span>${esc(x.productName)}</div><div class="s">${qtyFmt(x.qty)} × ${usd(x.unitCost)} · ${whenFmt(x.at)} ${del}</div></div>
-      <div class="r"><div class="a">−${usd(tot)}</div><div class="s">${S.tasa > 0 ? bs(tot * S.tasa) : ""}</div></div></div>`;
+      <div class="r"><div class="a">−${usd(tot)}</div><div class="s">${bsRec(tot, x)}</div></div></div>`;
   }
   if (o.k === "abono") {
     return `<div class="row pay"><div class="l"><div class="t"><span class="tag v">ABONO</span>${esc(x.customerName)}</div><div class="s">${x.full ? "Pagó todo · " : ""}${whenFmt(x.at)} ${del}</div></div>
-      <div class="r"><div class="a green">+${usd(x.amount)}</div><div class="s">${S.tasa > 0 ? bs(x.amount * S.tasa) : ""}</div></div></div>`;
+      <div class="r"><div class="a green">+${usd(x.amount)}</div><div class="s">${bsRec(x.amount, x)}</div></div></div>`;
   }
   const i = calc.saleInfo[x.id] || { total: x.qty * x.unitPrice, profit: 0 };
   const fi = o.k === "fiado";
@@ -526,16 +611,48 @@ function wireProductSelect() {
 }
 
 function sheetTasa() {
-  openSheet("Tasa del dólar", `<p class="note">¿A cuántos bolívares está el dólar? Se usa para mostrar todo en Bs.</p>
-    ${numField("f-tasa", "Bs por cada $1", "Ej: 365,5", S.tasa ? fmt(S.tasa, 2) : "")}
-    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar tasa</button>`);
+  let sel = S.rateSource || "manual";
+  const opts = Object.entries(RATE_SOURCES).map(([k, v]) => `<button class="chip-opt ${sel === k ? "on" : ""}" data-src="${k}">${esc(v.label)}</button>`).join("");
+  openSheet("Tasa para pasar a Bs", `<p class="note">Elige qué tasa quieres usar. Las automáticas se actualizan solas cada día (al abrir la app y cada 30 min). Tus montos siguen en $; la tasa solo sirve para mostrarlos en Bs.</p>
+    <div class="src-opts" id="f-src">${opts}</div>
+    <div id="f-manualwrap">${numField("f-tasa", "Bs por cada $1", "Ej: 365,5", (S.manualTasa || (S.rateSource === "manual" ? S.tasa : 0)) ? fmt(S.manualTasa || S.tasa, 2) : "")}</div>
+    <p class="note" id="f-srcnote"></p>
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar</button>`);
+  const wrap = document.getElementById("f-manualwrap"), note = document.getElementById("f-srcnote");
+  const upd = () => {
+    document.querySelectorAll("#f-src .chip-opt").forEach((b) => b.classList.toggle("on", b.dataset.src === sel));
+    wrap.classList.toggle("hidden", sel !== "manual");
+    note.textContent = sel === "manual" ? "Tú escribes la tasa y queda fija hasta que la cambies."
+      : sel === "bcv_eur" ? "Usa la tasa oficial del Euro del BCV para pasar tus montos a Bs."
+      : sel === "paralelo" ? "Usa el promedio del dólar paralelo / USDT del día."
+      : "Usa la tasa oficial del dólar del BCV del día.";
+  };
+  document.querySelectorAll("#f-src .chip-opt").forEach((b) => (b.onclick = () => { sel = b.dataset.src; upd(); }));
+  upd();
   document.getElementById("f-ok").onclick = async () => {
-    const t = parseNum(val("f-tasa"), { thousandsDot: true });
-    if (!(t > 0)) return (document.getElementById("f-err").textContent = "Escribe una tasa válida.");
+    const err = document.getElementById("f-err"), ok = document.getElementById("f-ok");
     try {
-      await S.fb.F.setDoc(S.fb.F.doc(S.fb.db, "users", S.user.uid, "settings", "main"), { tasa: t, updatedAt: S.fb.F.serverTimestamp() }, { merge: true });
-      S.tasa = t; closeSheet(); toast("Tasa guardada"); render();
-    } catch (e) { document.getElementById("f-err").textContent = "No se pudo guardar: " + (e.code || e.message); }
+      if (sel === "manual") {
+        const t = parseNum(val("f-tasa"), { thousandsDot: true });
+        if (!(t > 0)) return (err.textContent = "Escribe una tasa válida.");
+        await S.fb.F.setDoc(settingsRef(), { tasa: t, manualTasa: t, rateSource: "manual", rateDate: null, updatedAt: S.fb.F.serverTimestamp() }, { merge: true });
+        S.tasa = t; S.manualTasa = t; S.rateSource = "manual"; S.rateDate = null; S.rateErr = false;
+        closeSheet(); toast("Tasa guardada"); render();
+        return;
+      }
+      ok.disabled = true; ok.textContent = "Buscando tasa…";
+      let r = null;
+      try { r = await fetchRate(sel); } catch {}
+      if (!r && !(S.tasa > 0)) { ok.disabled = false; ok.textContent = "Guardar"; return (err.textContent = "No se pudo traer la tasa (sin conexión). Intenta de nuevo o usa Manual."); }
+      const upd2 = { rateSource: sel, updatedAt: S.fb.F.serverTimestamp() };
+      if (S.rateSource === "manual" && S.tasa > 0) upd2.manualTasa = S.tasa;
+      if (r) Object.assign(upd2, { tasa: r.tasa, rateDate: r.fecha, rateFetchedAt: Date.now() });
+      await S.fb.F.setDoc(settingsRef(), upd2, { merge: true });
+      if (upd2.manualTasa) S.manualTasa = upd2.manualTasa;
+      S.rateSource = sel;
+      if (r) { S.tasa = r.tasa; S.rateDate = r.fecha; S.rateErr = false; } else S.rateErr = true;
+      closeSheet(); toast(r ? `${RATE_SOURCES[sel].label}: ${bs(r.tasa)}` : "Sin conexión, usando la última tasa"); render();
+    } catch (e) { ok.disabled = false; ok.textContent = "Guardar"; err.textContent = "No se pudo guardar: " + (e.code || e.message); }
   };
 }
 
@@ -702,6 +819,7 @@ function bindCommon() {
       else if (a === "tab") { S.tab = el.dataset.tab; render(); window.scrollTo(0, 0); }
       else if (a === "period") { S.period = el.dataset.p; render(); }
       else if (a === "tasa") sheetTasa();
+      else if (a === "rate-refresh") refreshRate({ manualClick: true });
       else if (a === "compra") sheetCompra();
       else if (a === "venta") sheetVenta(el.dataset.type);
       else if (a === "abono") sheetAbono();
