@@ -493,7 +493,7 @@ async function changePlan(id, months) {
   if (months === -1) {
     const on = x.free !== true;
     if (!on && !confirm(`¿Quitarle el acceso gratis a ${x.name || x.email}? Pasará a prueba/pagado normal.`)) return;
-    try { await F.updateDoc(F.doc(S.fb.db, ROOT, id), { free: on, planChangedAt: F.serverTimestamp() }); toast(on ? "💝 Gratis para siempre ✅" : "Gratis quitado"); }
+    try { await F.updateDoc(F.doc(S.fb.db, "users", id), { free: on, planChangedAt: F.serverTimestamp() }); toast(on ? "💝 Gratis para siempre ✅" : "Gratis quitado"); }
     catch (e) { toast("No se pudo: " + (e.code || e.message)); }
     return;
   }
