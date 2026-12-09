@@ -133,6 +133,30 @@ const bsOnly = (n) => (S.tasa > 0 ? bs(n * S.tasa) : "Pon la tasa para ver Bs");
 const recTasa = (x) => (Number(x?.tasa) > 0 ? Number(x.tasa) : S.tasa);
 const bsRec = (n, x) => (recTasa(x) > 0 ? bs(n * recTasa(x)) : "");
 
+// ---------- estilo (Mujer rosado / Hombre azul marino) ----------
+const ESTILOS = { mujer: { icon: "🌸", label: "Mujer", theme: "#ec4899" }, hombre: { icon: "🎩", label: "Hombre", theme: "#1e293b" } };
+let estilo = (() => { try { return localStorage.getItem("cv-estilo") === "hombre" ? "hombre" : "mujer"; } catch { return "mujer"; } })();
+function applyEstilo(e) {
+  estilo = ESTILOS[e] ? e : "mujer";
+  const root = document.documentElement;
+  if (root && root.dataset) { if (estilo === "hombre") root.dataset.estilo = "hombre"; else delete root.dataset.estilo; }
+  const m = document.querySelector ? document.querySelector('meta[name="theme-color"]') : null; if (m) m.content = ESTILOS[estilo].theme;
+  try { localStorage.setItem("cv-estilo", estilo); } catch {}
+}
+applyEstilo(estilo);
+const estiloBtn = (cls = "btn sec small estilo-btn") => `<button class="${cls}" data-estilo-toggle title="Cambiar estilo (Mujer / Hombre)" aria-label="Cambiar estilo, ahora: ${ESTILOS[estilo].label}">${ESTILOS[estilo].icon} ⇄</button>`;
+const estiloFloat = () => estiloBtn("btn sec small estilo-btn estilo-float");
+async function toggleEstilo() {
+  const next = estilo === "hombre" ? "mujer" : "hombre";
+  applyEstilo(next);
+  document.querySelectorAll("[data-estilo-toggle]").forEach((b) => { b.textContent = `${ESTILOS[next].icon} ⇄`; b.setAttribute("aria-label", `Cambiar estilo, ahora: ${ESTILOS[next].label}`); });
+  toast(`Estilo ${ESTILOS[next].label} ${ESTILOS[next].icon}`);
+  if (S.fb && S.user && S.profile?.status === "aprobado" && !readOnly()) {
+    S.fb.F.setDoc(settingsRef(), { estilo: next, updatedAt: S.fb.F.serverTimestamp() }, { merge: true }).catch(() => {});
+  }
+}
+document.addEventListener("click", (ev) => { if (ev.target.closest && ev.target.closest("[data-estilo-toggle]")) toggleEstilo(); });
+
 // ---------- tasa automática ----------
 export const RATE_SOURCES = {
   manual: { label: "Manual", short: "Tasa manual" },
@@ -258,7 +282,7 @@ async function boot() {
     authMod.onAuthStateChanged(auth, onUser);
   } catch (e) {
     console.error(e);
-    $app.innerHTML = `<div class="auth"><div class="card center-msg"><div class="em">📶</div><h2>No se pudo cargar</h2><p class="note">Revisa tu conexión a internet y vuelve a abrir la app.</p><button class="btn" onclick="location.reload()">Reintentar</button></div></div>`;
+    $app.innerHTML = `<div class="auth">${estiloFloat()}<div class="card center-msg"><div class="em">📶</div><h2>No se pudo cargar</h2><p class="note">Revisa tu conexión a internet y vuelve a abrir la app.</p><button class="btn" onclick="location.reload()">Reintentar</button></div></div>`;
   }
 }
 
@@ -289,7 +313,7 @@ async function onUser(user) {
     S.profile = snap.data();
   } catch (e) {
     console.error(e);
-    $app.innerHTML = `<div class="auth"><div class="card center-msg"><div class="em">⚠️</div><h2>No se pudo leer tu cuenta</h2><p class="note">${esc(e.code || e.message)}<br>Si eres el dueño, revisa que pegaste las reglas de Firestore (INSTRUCCIONES.md).</p><button class="btn sec" data-act="logout">Salir</button></div></div>`;
+    $app.innerHTML = `<div class="auth">${estiloFloat()}<div class="card center-msg"><div class="em">⚠️</div><h2>No se pudo leer tu cuenta</h2><p class="note">${esc(e.code || e.message)}<br>Si eres el dueño, revisa que pegaste las reglas de Firestore (INSTRUCCIONES.md).</p><button class="btn sec" data-act="logout">Salir</button></div></div>`;
     bindCommon();
     return;
   }
@@ -332,6 +356,7 @@ function startDataIfAllowed() {
     S.rateSource = RATE_SOURCES[d.rateSource] ? d.rateSource : "manual";
     S.rateDate = d.rateDate || null;
     S.manualTasa = Number(d.manualTasa) || (S.rateSource === "manual" ? S.tasa : 0);
+    if (ESTILOS[d.estilo] && d.estilo !== estilo && !readOnly()) applyEstilo(d.estilo);
     if (S.rateSource !== "manual" && (!rateInit || prevSrc !== S.rateSource)) refreshRate();
     rateInit = true;
     scheduleRender();
@@ -344,7 +369,7 @@ function scheduleRender() { clearTimeout(rt); rt = setTimeout(render, 30); }
 
 // ---------- pantallas ----------
 function renderNotConfigured() {
-  $app.innerHTML = `<div class="auth">
+  $app.innerHTML = `<div class="auth">${estiloFloat()}
     <div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1></div>
     <div class="card"><h2>⚙️ Falta conectar Firebase</h2>
     <p class="note">Abre el archivo <b>firebase-config.js</b> y pega ahí los datos de tu app web de Firebase (apiKey, authDomain, projectId…). Los pasos están en <b>INSTRUCCIONES.md</b>.</p></div></div>`;
@@ -352,8 +377,8 @@ function renderNotConfigured() {
 
 let authMode = "login";
 function renderAuth(msg = "", ok = "") {
-  $app.innerHTML = `<div class="auth">
-    <div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1><p>Compras, ventas, fiados y ganancias 🌸</p></div>
+  $app.innerHTML = `<div class="auth">${estiloFloat()}
+    <div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1><p>Compras, ventas, fiados y ganancias ${estilo === "hombre" ? "💼" : "🌸"}</p></div>
     <div class="card">
       <div class="switch"><button data-mode="login" class="${authMode === "login" ? "on" : ""}">Entrar</button><button data-mode="signup" class="${authMode === "signup" ? "on" : ""}">Crear cuenta</button></div>
       ${authMode === "signup" ? `<label class="f" for="a-name">Tu nombre</label><input id="a-name" class="in" autocomplete="name" placeholder="Ej: María">` : ""}
@@ -512,7 +537,7 @@ async function changePlan(id, months) {
 function renderWaiting() {
   const st = S.profile?.status;
   const blocked = st === "bloqueado";
-  $app.innerHTML = `<div class="auth"><div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1></div>
+  $app.innerHTML = `<div class="auth">${estiloFloat()}<div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1></div>
     <div class="card center-msg">
       <div class="em">${blocked ? "🚫" : "⏳"}</div>
       <h2>${blocked ? "Tu acceso está bloqueado" : "Esperando aprobación"}</h2>
@@ -541,7 +566,7 @@ function render() {
   else if (S.tab === "admin" && S.isAdmin) body = viewAdmin();
   $app.innerHTML = `<div class="wrap">
     <div class="topbar"><div class="brand"><img src="icon-192.png" alt="">Cuentas de Ventas</div>
-      <div style="display:flex;align-items:center;gap:6px"><span class="who">${esc(S.profile?.name || S.user.email)}</span><button class="btn sec small" data-act="logout">Salir</button></div></div>
+      <div style="display:flex;align-items:center;gap:6px"><span class="who">${esc(S.profile?.name || S.user.email)}</span>${estiloBtn()}<button class="btn sec small" data-act="logout">Salir</button></div></div>
     ${S.tab !== "admin" ? planBar() : ""}
     ${body}
   </div>
