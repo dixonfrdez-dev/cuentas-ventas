@@ -1,7 +1,7 @@
 // Service worker: guarda la "cáscara" de la app para que abra rápido y sin internet.
-const CACHE = "cuentas-ventas-v2";
+const CACHE = "cuentas-ventas-v3";
 const SHELL = [
-  "./", "./index.html", "./styles.css", "./app.js", "./firebase-config.js", "./manifest.json",
+  "./", "./index.html", "./styles.css", "./app.js", "./firebase-config.js", "./plan.js", "./manifest.json",
   "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png",
 ];
 self.addEventListener("install", (e) => {

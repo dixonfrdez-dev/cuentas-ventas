@@ -1,7 +1,10 @@
 // Cuentas de Ventas — PWA con Firebase (Auth + Firestore)
 import { firebaseConfig } from "./firebase-config.js";
+import * as P from "./plan.js";
 
 const OWNER_EMAIL = "dixonfrdez@gmail.com"; // dueño / admin principal
+const PAGO_DOC = "pagoVentas";
+const APP_NAME = "Cuentas de Ventas";
 const SDK = "https://www.gstatic.com/firebasejs/10.14.1";
 
 const $app = document.getElementById("app");
@@ -295,11 +298,13 @@ async function onUser(user) {
   else {
     try { const a = await F.getDoc(F.doc(db, "config", "admins")); S.isAdmin = a.exists(); } catch { S.isAdmin = false; }
   }
+  S.pago = P.cleanPago(null);
+  S.unsub.push(F.onSnapshot(F.doc(db, "config", PAGO_DOC), (s) => { S.pago = P.cleanPago(s.data()); scheduleRender(); }, () => {}));
   // Escuchar cambios de mi perfil (si me aprueban o bloquean, se actualiza solo)
   S.unsub.push(F.onSnapshot(ref, (s) => {
     const before = S.profile?.status;
     S.profile = s.data() || S.profile;
-    if (before !== S.profile?.status) { stopData(); startDataIfAllowed(); render(); }
+    if (before !== S.profile?.status) { stopData(); startDataIfAllowed(); render(); } else scheduleRender();
   }, () => {}));
   startDataIfAllowed();
   render();
@@ -404,6 +409,106 @@ function renderAuth(msg = "", ok = "") {
   bindCommon();
 }
 
+// ---------- suscripción (prueba / pagado) ----------
+const isOwnerUser = () => (S.user?.email || "").toLowerCase() === OWNER_EMAIL;
+const plan = () => P.planState(S.profile, Date.now(), isOwnerUser());
+const readOnly = () => canUse() && !plan().active;
+const dayOnly = (ms) => new Intl.DateTimeFormat("es-VE", { timeZone: TZ, day: "2-digit", month: "short", year: "numeric" }).format(new Date(ms));
+const priceTxt = () => `$${fmt(S.pago?.price ?? 2, 2)}/mes`;
+function payInfoHtml() {
+  const pg = S.pago || P.cleanPago(null);
+  const msg = `Hola, ya pagué la suscripción de ${APP_NAME} (${priceTxt()}). Mi correo en la app: ${S.user?.email || ""}. Te mando el comprobante.`;
+  const wa = P.waLink(pg.whatsapp, msg);
+  return `<div class="pay-price">${esc(priceTxt())}</div>
+    ${pg.methods.trim() ? `<div class="pay-methods">${esc(pg.methods)}</div>` : `<p class="note">Pídele los datos de pago al administrador.</p>`}
+    ${wa ? `<a class="btn" href="${esc(wa)}" target="_blank" rel="noopener">✅ Ya pagué — mandar comprobante por WhatsApp</a>` : ""}
+    <p class="note">Cuando el administrador confirme tu pago, la app se activa sola.</p>`;
+}
+function planBar() {
+  const p = plan();
+  if (p.kind === "owner" || !canUse()) return "";
+  if (p.kind === "expired") return `<div class="card plan-exp"><div class="em">⏰</div>
+    <h2>${p.wasPaid ? "Tu suscripción venció" : "Tu prueba terminó"}</h2>
+    <p class="note">Tus datos siguen guardados: puedes verlos y bajar tu respaldo. Para seguir anotando, paga la suscripción:</p>
+    ${payInfoHtml()}
+    <button class="btn sec" data-act="export-json">⬇️ Bajar respaldo</button></div>`;
+  if (p.kind === "trial") return `<button class="plan-bar" data-act="pago">🎁 Te queda${p.daysLeft === 1 ? "" : "n"} <b>${p.daysLeft} día${p.daysLeft === 1 ? "" : "s"}</b> de prueba gratis · Ver precio</button>`;
+  if (p.kind === "paid" && p.daysLeft <= 3) return `<button class="plan-bar" data-act="pago">⏳ Tu suscripción vence en <b>${p.daysLeft} día${p.daysLeft === 1 ? "" : "s"}</b> · Renovar</button>`;
+  return "";
+}
+function sheetPago() {
+  const p = plan();
+  const head = p.kind === "trial" ? `<p class="note">Prueba gratis hasta el <b>${esc(dayOnly(p.until))}</b>. Después cuesta:</p>`
+    : p.kind === "paid" ? `<p class="note">Pagado hasta el <b>${esc(dayOnly(p.until))}</b>. Para renovar:</p>`
+    : `<p class="note">${p.wasPaid ? "Tu suscripción venció" : "Tu prueba terminó"}. Puedes ver tus datos, pero para anotar necesitas pagar:</p>`;
+  openSheet("💳 Suscripción", head + payInfoHtml() + `<button class="btn sec" data-close>Cerrar</button>`);
+}
+function exportJson() {
+  const strip = (arr) => (arr || []).map((o) => { const c = { ...o }; for (const k of Object.keys(c)) { const v = c[k]; if (v && typeof v.toMillis === "function") c[k] = v.toMillis(); } return c; });
+  const data = { app: "cuentas-de-ventas", version: 1, exportedAt: Date.now(), tasa: S.tasa, products: strip(S.data.products), purchases: strip(S.data.purchases), sales: strip(S.data.sales), customers: strip(S.data.customers), payments: strip(S.data.payments) };
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }));
+  a.download = `cuentas-de-ventas-${dayKey(Date.now())}.json`;
+  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+}
+const WRITE_ACTS = new Set(["compra", "venta", "abono", "cliente", "borrar", "tasa"]);
+function planPill(x) {
+  if ((x.email || "").toLowerCase() === OWNER_EMAIL) return `<span class="tag g">Dueño · gratis</span>`;
+  if ((x.status || "pendiente") !== "aprobado") return "";
+  const p = P.planState(x, Date.now(), false);
+  if (p.kind === "free") return `<span class="tag g">💝 Gratis siempre</span>`;
+  if (p.kind === "paid") return `<span class="tag g">Pagado hasta ${esc(dayOnly(p.until))}</span>`;
+  if (p.kind === "trial") return `<span class="tag p">Prueba hasta ${esc(dayOnly(p.until))}</span>`;
+  return `<span class="tag r">Vencido${p.until ? " " + esc(dayOnly(p.until)) : ""}</span>`;
+}
+function planBtns(x) {
+  if ((x.email || "").toLowerCase() === OWNER_EMAIL || (x.status || "pendiente") !== "aprobado") return "";
+  return `<button class="btn green-b small" data-act="plan" data-id="${esc(x.id)}" data-m="1">+1 mes</button><button class="btn green-b small" data-act="plan" data-id="${esc(x.id)}" data-m="3">+3 meses</button><button class="btn red-b small" data-act="plan" data-id="${esc(x.id)}" data-m="0">Quitar</button><button class="btn sec small" data-act="plan" data-id="${esc(x.id)}" data-m="-1">${x.free === true ? "Quitar gratis" : "💝 Gratis siempre"}</button>`;
+}
+function cobroCard() {
+  const pg = S.pago || P.cleanPago(null);
+  return `<div class="card"><h2>💳 Ajustes de cobro</h2>
+    ${numField("pg-price", "Precio por mes (USD)", "2", String(pg.price).replace(".", ","))}
+    <label class="f" for="pg-methods">Cómo te pagan (lo ve quien tiene que pagar)</label>
+    <textarea id="pg-methods" class="in" rows="4" placeholder="Escribe aquí tus datos de pago">${esc(pg.methods)}</textarea>
+    <label class="f" for="pg-wa">Tu WhatsApp para recibir comprobantes</label>
+    <input id="pg-wa" class="in" type="tel" inputmode="tel" placeholder="Ej: 0414-0000000" value="${esc(pg.whatsapp)}">
+    <div class="err" id="pg-err"></div>
+    <button class="btn" id="pg-save">Guardar ajustes de cobro</button>
+    <p class="note">Usuarios nuevos: ${P.TRIAL_DAYS} días gratis desde que los apruebas. Los que ya estaban: prueba hasta el ${esc(dayOnly(P.LEGACY_END_MS - 1))}. Tú (dueño) nunca pagas.</p></div>`;
+}
+async function savePago() {
+  const err = document.getElementById("pg-err");
+  const price = parseNum(val("pg-price"));
+  if (!(price > 0)) { err.textContent = "Pon un precio válido."; return; }
+  try {
+    await S.fb.F.setDoc(S.fb.F.doc(S.fb.db, "config", PAGO_DOC), { price, methods: val("pg-methods").trim(), whatsapp: val("pg-wa").trim(), updatedAt: S.fb.F.serverTimestamp() });
+    toast("Ajustes de cobro guardados ✅");
+  } catch (e) { err.textContent = "No se pudo guardar: " + (e.code || e.message); }
+}
+async function changePlan(id, months) {
+  const x = S.adminUsers.find((u) => u.id === id); if (!x) return;
+  const { F } = S.fb; const now = Date.now();
+  let upd;
+  if (months === -1) {
+    const on = x.free !== true;
+    if (!on && !confirm(`¿Quitarle el acceso gratis a ${x.name || x.email}? Pasará a prueba/pagado normal.`)) return;
+    try { await F.updateDoc(F.doc(S.fb.db, ROOT, id), { free: on, planChangedAt: F.serverTimestamp() }); toast(on ? "💝 Gratis para siempre ✅" : "Gratis quitado"); }
+    catch (e) { toast("No se pudo: " + (e.code || e.message)); }
+    return;
+  }
+  if (months > 0) {
+    const cur = P.planState(x, now, false);
+    const base = cur.kind === "paid" ? cur.until : now;
+    upd = { paidUntil: F.Timestamp.fromMillis(P.extendPaid(base, months, now)) };
+  } else {
+    if (!confirm(`¿Quitarle el acceso pagado/prueba a ${x.name || x.email}? Podrá ver sus datos pero no anotar.`)) return;
+    upd = { paidUntil: F.Timestamp.fromMillis(now), trialEnds: F.Timestamp.fromMillis(now) };
+  }
+  try { await F.updateDoc(F.doc(S.fb.db, "users", id), { ...upd, planChangedAt: F.serverTimestamp() }); toast(months > 0 ? `+${months} mes${months > 1 ? "es" : ""} ✅` : "Acceso quitado"); }
+  catch (e) { toast("No se pudo: " + (e.code || e.message)); }
+}
+
 function renderWaiting() {
   const st = S.profile?.status;
   const blocked = st === "bloqueado";
@@ -437,6 +542,7 @@ function render() {
   $app.innerHTML = `<div class="wrap">
     <div class="topbar"><div class="brand"><img src="icon-192.png" alt="">Cuentas de Ventas</div>
       <div style="display:flex;align-items:center;gap:6px"><span class="who">${esc(S.profile?.name || S.user.email)}</span><button class="btn sec small" data-act="logout">Salir</button></div></div>
+    ${S.tab !== "admin" ? planBar() : ""}
     ${body}
   </div>
   <nav class="tabs">${tabs.map(([k, ic, l]) => `<button class="tab ${S.tab === k ? "on" : ""}" data-act="tab" data-tab="${k}"><span class="ic">${ic}</span>${l}</button>`).join("")}</nav>`;
@@ -535,6 +641,7 @@ function viewAdmin() {
   const pend = u.filter((x) => x.status === "pendiente").length;
   const d = (v) => { const ms = tsToMs(v); return ms ? whenFmt(ms) : "—"; };
   return `<div class="card hero"><div class="label">Panel de administrador</div><div class="big">${u.length} usuario${u.length === 1 ? "" : "s"}</div><div class="sub">${pend} esperando aprobación</div></div>
+  ${cobroCard()}
   <div class="card"><h2>👑 Quién entra a tu app</h2>
   ${u.length ? `<div class="list">${u.map((x) => {
     const me = x.id === S.user.uid;
@@ -551,7 +658,8 @@ function viewAdmin() {
       <div class="l"><div class="t">${esc(x.name || "(sin nombre)")} ${me ? '<span class="tag p">TÚ</span>' : ""}</div><div class="s" style="word-break:break-all">${esc(x.email || "")}</div></div>
       <span class="status-pill st-${esc(st)}">${esc(st)}</span></div>
       <div class="s">Registrado: ${d(x.createdAt)} · Último ingreso: ${d(x.lastLoginAt)}</div>
-      ${btns ? `<div class="btns">${btns}</div>` : ""}</div>`;
+      ${planPill(x) ? `<div class="s">${planPill(x)}</div>` : ""}
+      ${btns || planBtns(x) ? `<div class="btns">${btns}${planBtns(x)}</div>` : ""}</div>`;
   }).join("")}</div>` : `<div class="empty">Cargando usuarios…</div>`}
   <p class="note" style="margin-top:10px">Cada persona ve solo sus propias cuentas. Si bloqueas a alguien, no podrá abrir sus datos hasta que lo vuelvas a aprobar.</p></div>`;
 }
@@ -814,6 +922,7 @@ function bindCommon() {
   document.querySelectorAll("[data-act]").forEach((el) => {
     el.onclick = async () => {
       const a = el.dataset.act;
+      if (WRITE_ACTS.has(a) && readOnly()) { sheetPago(); return; }
       if (a === "logout") { stopListeners(); stopData(); S.tab = "inicio"; await S.fb.A.signOut(S.fb.auth); }
       else if (a === "install") doInstall();
       else if (a === "tab") { S.tab = el.dataset.tab; render(); window.scrollTo(0, 0); }
@@ -825,6 +934,9 @@ function bindCommon() {
       else if (a === "abono") sheetAbono();
       else if (a === "cliente") sheetCliente();
       else if (a === "cliente-ver") sheetClienteVer(el.dataset.id);
+      else if (a === "pago") sheetPago();
+      else if (a === "export-json") exportJson();
+      else if (a === "plan") changePlan(el.dataset.id, Number(el.dataset.m));
       else if (a === "borrar") {
         const col = { compra: "purchases", venta: "sales", fiado: "sales", abono: "payments" }[el.dataset.k];
         if (!confirm("¿Borrar este movimiento? Las cuentas se recalculan.")) return;
@@ -833,14 +945,21 @@ function bindCommon() {
       } else if (a === "st") {
         const st = el.dataset.st;
         if (st === "bloqueado" && !confirm("¿Bloquear a esta persona? No podrá usar la app hasta que la vuelvas a aprobar.")) return;
-        try { await S.fb.F.updateDoc(S.fb.F.doc(S.fb.db, "users", el.dataset.id), { status: st, statusChangedAt: S.fb.F.serverTimestamp() }); toast(st === "aprobado" ? "Aprobado ✅" : "Bloqueado 🚫"); }
+        const F = S.fb.F, tgt = S.adminUsers.find((u) => u.id === el.dataset.id) || {};
+        const upd = { status: st, statusChangedAt: F.serverTimestamp() };
+        // al aprobar por primera vez: arranca la prueba gratis
+        if (st === "aprobado" && tgt.trialEnds == null && tgt.paidUntil == null && (tgt.email || "").toLowerCase() !== OWNER_EMAIL) { upd.trialEnds = F.Timestamp.fromMillis(P.newTrialEnd()); upd.approvedAt = F.serverTimestamp(); }
+        try { await F.updateDoc(F.doc(S.fb.db, "users", el.dataset.id), upd); toast(st === "aprobado" ? "Aprobado ✅" : "Bloqueado 🚫"); }
         catch (e) { toast("No se pudo cambiar: " + (e.code || "")); }
       }
     };
   });
   if (!S.deferredPrompt && !isIOS()) {
     // Android sin el aviso todavía: el botón igual explica cómo instalar desde el menú.
-  }
+  }  const pgs = document.getElementById("pg-save"); if (pgs) pgs.onclick = savePago;
+  document.querySelectorAll("#app [data-comma]").forEach((b) => {
+    b.onclick = () => { const inp = document.getElementById(b.dataset.comma); if (!inp) return; const st = inp.selectionStart ?? inp.value.length, en = inp.selectionEnd ?? inp.value.length; inp.value = inp.value.slice(0, st) + "," + inp.value.slice(en); inp.focus(); try { inp.setSelectionRange(st + 1, st + 1); } catch {} };
+  });
 }
 
 boot();

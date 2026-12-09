@@ -180,3 +180,12 @@ label.f { display: block; font-size: .82rem; font-weight: 700; color: var(--mute
 .src-opts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0 12px; }
 .chip-opt { border: 1px solid var(--border); background: var(--surface-2); color: var(--text); border-radius: 14px; padding: 10px 8px; font-weight: 600; font-size: .88rem; }
 .chip-opt.on { background: linear-gradient(135deg, var(--accent-2), var(--accent)); color: var(--on-accent); border-color: transparent; }
+
+/* ---- suscripción ---- */
+.plan-bar { display: block; width: 100%; text-align: left; border: 1px solid var(--border); background: var(--surface); color: inherit; border-radius: 14px; padding: 9px 12px; margin: 0 0 12px; font: inherit; font-size: .9rem; cursor: pointer; }
+.plan-exp { text-align: center; border: 1.5px solid var(--accent); }
+.plan-exp .em { font-size: 2.2rem; }
+.pay-price { font-size: 1.9rem; font-weight: 900; margin: 8px 0; text-align: center; color: var(--accent); }
+.pay-methods { white-space: pre-wrap; text-align: left; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; margin: 8px 0 12px; font-size: .95rem; word-break: break-word; }
+a.btn { display: block; text-align: center; text-decoration: none; box-sizing: border-box; }
+textarea.in { resize: vertical; min-height: 84px; font: inherit; }
