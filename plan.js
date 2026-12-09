@@ -50,3 +50,17 @@ export function cleanPago(d) {
   const price = Number(d?.price);
   return { price: price > 0 ? price : DEFAULT_PAGO.price, methods: String(d?.methods || ""), whatsapp: String(d?.whatsapp || "") };
 }
+
+// Precio especial por usuario (campo `precio` en su perfil; solo un admin lo escribe).
+// null = usa el precio general de «Ajustes de cobro». $0 se permite (mejor usar «Gratis siempre»).
+export function cleanPrecio(v) {
+  if (v == null || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+}
+export function priceFor(profile, generalPrice) {
+  const esp = cleanPrecio(profile?.precio);
+  return esp != null ? esp : generalPrice;
+}
+// Campos del perfil que el propio usuario NUNCA puede cambiar (igual que firestore.rules)
+export const LOCKED_KEYS = ["status", "email", "createdAt", "reviewedAt", "trialEnds", "paidUntil", "approvedAt", "planChangedAt", "free", "precio"];

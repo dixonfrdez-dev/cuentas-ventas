@@ -380,3 +380,4 @@ a.btn.share-wa { display: block; text-align: center; text-decoration: none; box-
 .share-open { margin-top: 10px; }
 .share-top { white-space: nowrap; }
 @media (max-width: 400px) { .share-lbl { display: none; } }
+.price-gen{font-size:12px;opacity:.75;margin-left:4px}

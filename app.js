@@ -174,7 +174,7 @@ document.addEventListener("click", (ev) => {
   const pk = ev.target.closest("[data-estilo-pick]");
   if (pk) { pickEstilo(pk.dataset.estiloPick); return; }
   if (ev.target.closest("[data-estilo-toggle]")) { sheetEstilo(); return; }
-  if (ev.target.closest("[data-share]")) openShare({ key: "ventas", price: S.user ? S.pagoPrice : null, openSheet, toast });
+  if (ev.target.closest("[data-share]")) openShare({ key: "ventas", price: S.user ? P.priceFor(S.profile, S.pagoPrice) : null, openSheet, toast });
 });
 
 // ---------- tasa automática ----------
@@ -460,7 +460,8 @@ const isOwnerUser = () => (S.user?.email || "").toLowerCase() === OWNER_EMAIL;
 const plan = () => P.planState(S.profile, Date.now(), isOwnerUser());
 const readOnly = () => canUse() && !plan().active;
 const dayOnly = (ms) => new Intl.DateTimeFormat("es-VE", { timeZone: TZ, day: "2-digit", month: "short", year: "numeric" }).format(new Date(ms));
-const priceTxt = () => `$${fmt(S.pago?.price ?? 2, 2)}/mes`;
+const myPrice = () => P.priceFor(S.profile, S.pago?.price ?? 2);
+const priceTxt = () => `$${fmt(myPrice(), 2)}/mes`;
 function payInfoHtml() {
   const pg = S.pago || P.cleanPago(null);
   const msg = `Hola, ya pagué la suscripción de ${APP_NAME} (${priceTxt()}). Mi correo en la app: ${S.user?.email || ""}. Te mando el comprobante.`;
@@ -503,13 +504,20 @@ function planPill(x) {
   if ((x.status || "pendiente") !== "aprobado") return "";
   const p = P.planState(x, Date.now(), false);
   if (p.kind === "free") return `<span class="tag g">💝 Gratis siempre</span>`;
-  if (p.kind === "paid") return `<span class="tag g">Pagado hasta ${esc(dayOnly(p.until))}</span>`;
-  if (p.kind === "trial") return `<span class="tag p">Prueba hasta ${esc(dayOnly(p.until))}</span>`;
-  return `<span class="tag r">Vencido${p.until ? " " + esc(dayOnly(p.until)) : ""}</span>`;
+  if (p.kind === "paid") return `<span class="tag g">Pagado hasta ${esc(dayOnly(p.until))}</span>${pricePill(x)}`;
+  if (p.kind === "trial") return `<span class="tag p">Prueba hasta ${esc(dayOnly(p.until))}</span>${pricePill(x)}`;
+  return `<span class="tag r">Vencido${p.until ? " " + esc(dayOnly(p.until)) : ""}</span>${pricePill(x)}`;
+}
+// precio que paga cada usuario (especial o general)
+function pricePill(x) {
+  if ((x.email || "").toLowerCase() === OWNER_EMAIL || (x.status || "pendiente") !== "aprobado" || x.free === true) return "";
+  const esp = P.cleanPrecio(x.precio);
+  return esp != null ? ` <span class="tag p">💲 Precio: $${fmt(esp, 2)}/mes (especial)</span>`
+    : ` <span class="price-gen">Precio general $${fmt(S.pago?.price ?? 2, 2)}/mes</span>`;
 }
 function planBtns(x) {
   if ((x.email || "").toLowerCase() === OWNER_EMAIL || (x.status || "pendiente") !== "aprobado") return "";
-  return `<button class="btn green-b small" data-act="plan" data-id="${esc(x.id)}" data-m="1">+1 mes</button><button class="btn green-b small" data-act="plan" data-id="${esc(x.id)}" data-m="3">+3 meses</button><button class="btn red-b small" data-act="plan" data-id="${esc(x.id)}" data-m="0">Quitar</button><button class="btn sec small" data-act="plan" data-id="${esc(x.id)}" data-m="-1">${x.free === true ? "Quitar gratis" : "💝 Gratis siempre"}</button>`;
+  return `<button class="btn green-b small" data-act="plan" data-id="${esc(x.id)}" data-m="1">+1 mes</button><button class="btn green-b small" data-act="plan" data-id="${esc(x.id)}" data-m="3">+3 meses</button><button class="btn red-b small" data-act="plan" data-id="${esc(x.id)}" data-m="0">Quitar</button><button class="btn sec small" data-act="plan" data-id="${esc(x.id)}" data-m="-1">${x.free === true ? "Quitar gratis" : "💝 Gratis siempre"}</button><button class="btn sec small" data-act="precio" data-id="${esc(x.id)}">💲 Precio especial</button>`;
 }
 function cobroCard() {
   const pg = S.pago || P.cleanPago(null);
@@ -531,6 +539,34 @@ async function savePago() {
     await S.fb.F.setDoc(S.fb.F.doc(S.fb.db, "config", PAGO_DOC), { price, methods: val("pg-methods").trim(), whatsapp: val("pg-wa").trim(), updatedAt: S.fb.F.serverTimestamp() });
     toast("Ajustes de cobro guardados ✅");
   } catch (e) { err.textContent = "No se pudo guardar: " + (e.code || e.message); }
+}
+function sheetPrecio(id) {
+  const x = S.adminUsers.find((u) => u.id === id); if (!x) return;
+  const esp = P.cleanPrecio(x.precio), gen = S.pago?.price ?? 2;
+  openSheet("💲 Precio especial", `<p class="note">Para <b>${esc(x.name || x.email || "")}</b>. Precio general: <b>$${fmt(gen, 2)}/mes</b>${esp != null ? ` · ahora paga <b>$${fmt(esp, 2)}/mes</b> (especial)` : ""}.</p>
+    ${numField("pp-val", "Precio por mes para este usuario (USD)", "Ej: 1,50", esp != null ? String(esp).replace(".", ",") : "")}
+    <p class="note" id="pp-hint">Ese precio lo verá solo esta persona (en su prueba, al pagar y al compartir). Los demás siguen con el general.</p>
+    <div class="err" id="pp-err"></div>
+    <button class="btn" id="pp-save">Guardar</button>
+    ${esp != null ? `<button class="btn sec" id="pp-del">Quitar (usar precio general)</button>` : ""}`);
+  const inp = document.getElementById("pp-val"), hint = document.getElementById("pp-hint");
+  const base = hint.textContent;
+  inp.addEventListener("input", () => {
+    const v = parseNum(val("pp-val"));
+    hint.innerHTML = v === 0 ? "Con $0 mejor usa <b>💝 Gratis siempre</b>: así nunca le vence ni le sale pantalla de pago." : esc(base);
+  });
+  document.getElementById("pp-save").onclick = async () => {
+    const err = document.getElementById("pp-err");
+    const v = P.cleanPrecio(parseNum(val("pp-val")));
+    if (v == null) { err.textContent = "Pon un precio válido (ej: 1,50)."; return; }
+    try { await S.fb.F.updateDoc(S.fb.F.doc(S.fb.db, "users", id), { precio: v, planChangedAt: S.fb.F.serverTimestamp() }); closeSheet(); toast(`Precio especial $${fmt(v, 2)}/mes ✅`); }
+    catch (e) { err.textContent = "No se pudo guardar: " + (e.code || e.message); }
+  };
+  const del = document.getElementById("pp-del");
+  if (del) del.onclick = async () => {
+    try { await S.fb.F.updateDoc(S.fb.F.doc(S.fb.db, "users", id), { precio: S.fb.F.deleteField(), planChangedAt: S.fb.F.serverTimestamp() }); closeSheet(); toast("Ahora usa el precio general ✅"); }
+    catch (e) { document.getElementById("pp-err").textContent = "No se pudo: " + (e.code || e.message); }
+  };
 }
 async function changePlan(id, months) {
   const x = S.adminUsers.find((u) => u.id === id); if (!x) return;
@@ -984,6 +1020,7 @@ function bindCommon() {
       else if (a === "pago") sheetPago();
       else if (a === "export-json") exportJson();
       else if (a === "plan") changePlan(el.dataset.id, Number(el.dataset.m));
+      else if (a === "precio") sheetPrecio(el.dataset.id);
       else if (a === "borrar") {
         const col = { compra: "purchases", venta: "sales", fiado: "sales", abono: "payments" }[el.dataset.k];
         if (!confirm("¿Borrar este movimiento? Las cuentas se recalculan.")) return;
