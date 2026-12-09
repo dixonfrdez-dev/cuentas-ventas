@@ -133,29 +133,47 @@ const bsOnly = (n) => (S.tasa > 0 ? bs(n * S.tasa) : "Pon la tasa para ver Bs");
 const recTasa = (x) => (Number(x?.tasa) > 0 ? Number(x.tasa) : S.tasa);
 const bsRec = (n, x) => (recTasa(x) > 0 ? bs(n * recTasa(x)) : "");
 
-// ---------- estilo (Mujer rosado / Hombre azul marino) ----------
-const ESTILOS = { mujer: { icon: "🌸", label: "Mujer", theme: "#ec4899" }, hombre: { icon: "🎩", label: "Hombre", theme: "#1e293b" } };
-let estilo = (() => { try { return localStorage.getItem("cv-estilo") === "hombre" ? "hombre" : "mujer"; } catch { return "mujer"; } })();
+// ---------- estilos (4: Rosa, Lila, Marino, Ejecutivo) ----------
+const ESTILOS = {
+  mujer: { icon: "🌸", label: "Rosa", group: "Mujer", theme: "#ec4899", sw: ["#f472b6", "#db2777"], sub: "🌸" },
+  lila: { icon: "💜", label: "Lila", group: "Mujer", theme: "#7c5a9e", sw: ["#c4b5fd", "#b8860b"], sub: "💜" },
+  hombre: { icon: "🎩", label: "Marino", group: "Hombre", theme: "#1e293b", sw: ["#1e3a5f", "#c9a54c"], sub: "💼" },
+  ejecutivo: { icon: "🖤", label: "Ejecutivo", group: "Hombre", theme: "#18181b", sw: ["#27272a", "#10b981"], sub: "💼" },
+};
+const okEstilo = (e) => (Object.prototype.hasOwnProperty.call(ESTILOS, e) ? e : "mujer");
+let estilo = (() => { try { return okEstilo(localStorage.getItem("cv-estilo")); } catch { return "mujer"; } })();
 function applyEstilo(e) {
-  estilo = ESTILOS[e] ? e : "mujer";
+  estilo = okEstilo(e);
   const root = document.documentElement;
-  if (root && root.dataset) { if (estilo === "hombre") root.dataset.estilo = "hombre"; else delete root.dataset.estilo; }
+  if (root && root.dataset) { if (estilo !== "mujer") root.dataset.estilo = estilo; else delete root.dataset.estilo; }
   const m = document.querySelector ? document.querySelector('meta[name="theme-color"]') : null; if (m) m.content = ESTILOS[estilo].theme;
   try { localStorage.setItem("cv-estilo", estilo); } catch {}
+  if (document.querySelectorAll) document.querySelectorAll("[data-estilo-toggle]").forEach((b) => { b.textContent = `${ESTILOS[estilo].icon} ▾`; b.setAttribute("aria-label", `Cambiar estilo, ahora: ${ESTILOS[estilo].label}`); });
 }
 applyEstilo(estilo);
-const estiloBtn = (cls = "btn sec small estilo-btn") => `<button class="${cls}" data-estilo-toggle title="Cambiar estilo (Mujer / Hombre)" aria-label="Cambiar estilo, ahora: ${ESTILOS[estilo].label}">${ESTILOS[estilo].icon} ⇄</button>`;
+const estiloBtn = (cls = "btn sec small estilo-btn") => `<button class="${cls}" data-estilo-toggle title="Cambiar estilo" aria-label="Cambiar estilo, ahora: ${ESTILOS[estilo].label}">${ESTILOS[estilo].icon} ▾</button>`;
 const estiloFloat = () => estiloBtn("btn sec small estilo-btn estilo-float");
-async function toggleEstilo() {
-  const next = estilo === "hombre" ? "mujer" : "hombre";
+function sheetEstilo() {
+  const row = (k) => { const e = ESTILOS[k]; return `<button class="estilo-opt${k === estilo ? " on" : ""}" data-estilo-pick="${k}"><span class="sw" style="background:linear-gradient(135deg, ${e.sw[0]} 0 55%, ${e.sw[1]} 55% 100%)"></span><span class="nm">${e.icon} ${e.label}</span><span class="ck">${k === estilo ? "✓" : ""}</span></button>`; };
+  openSheet("Elige tu estilo", `<p class="note">Se guarda para ti. Puedes cambiarlo cuando quieras.</p>
+    <div class="estilo-grp">Mujer</div>${row("mujer")}${row("lila")}
+    <div class="estilo-grp">Hombre</div>${row("hombre")}${row("ejecutivo")}`);
+}
+function pickEstilo(next) {
+  next = okEstilo(next);
   applyEstilo(next);
-  document.querySelectorAll("[data-estilo-toggle]").forEach((b) => { b.textContent = `${ESTILOS[next].icon} ⇄`; b.setAttribute("aria-label", `Cambiar estilo, ahora: ${ESTILOS[next].label}`); });
+  closeSheet();
   toast(`Estilo ${ESTILOS[next].label} ${ESTILOS[next].icon}`);
   if (S.fb && S.user && S.profile?.status === "aprobado" && !readOnly()) {
     S.fb.F.setDoc(settingsRef(), { estilo: next, updatedAt: S.fb.F.serverTimestamp() }, { merge: true }).catch(() => {});
   }
 }
-document.addEventListener("click", (ev) => { if (ev.target.closest && ev.target.closest("[data-estilo-toggle]")) toggleEstilo(); });
+document.addEventListener("click", (ev) => {
+  if (!ev.target.closest) return;
+  const pk = ev.target.closest("[data-estilo-pick]");
+  if (pk) { pickEstilo(pk.dataset.estiloPick); return; }
+  if (ev.target.closest("[data-estilo-toggle]")) sheetEstilo();
+});
 
 // ---------- tasa automática ----------
 export const RATE_SOURCES = {
@@ -356,7 +374,7 @@ function startDataIfAllowed() {
     S.rateSource = RATE_SOURCES[d.rateSource] ? d.rateSource : "manual";
     S.rateDate = d.rateDate || null;
     S.manualTasa = Number(d.manualTasa) || (S.rateSource === "manual" ? S.tasa : 0);
-    if (ESTILOS[d.estilo] && d.estilo !== estilo && !readOnly()) applyEstilo(d.estilo);
+    if (Object.prototype.hasOwnProperty.call(ESTILOS, d.estilo) && d.estilo !== estilo && !readOnly()) applyEstilo(d.estilo);
     if (S.rateSource !== "manual" && (!rateInit || prevSrc !== S.rateSource)) refreshRate();
     rateInit = true;
     scheduleRender();
@@ -378,7 +396,7 @@ function renderNotConfigured() {
 let authMode = "login";
 function renderAuth(msg = "", ok = "") {
   $app.innerHTML = `<div class="auth">${estiloFloat()}
-    <div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1><p>Compras, ventas, fiados y ganancias ${estilo === "hombre" ? "💼" : "🌸"}</p></div>
+    <div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1><p>Compras, ventas, fiados y ganancias ${ESTILOS[estilo].sub}</p></div>
     <div class="card">
       <div class="switch"><button data-mode="login" class="${authMode === "login" ? "on" : ""}">Entrar</button><button data-mode="signup" class="${authMode === "signup" ? "on" : ""}">Crear cuenta</button></div>
       ${authMode === "signup" ? `<label class="f" for="a-name">Tu nombre</label><input id="a-name" class="in" autocomplete="name" placeholder="Ej: María">` : ""}

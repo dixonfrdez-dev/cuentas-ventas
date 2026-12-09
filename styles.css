@@ -253,3 +253,119 @@ html[data-estilo="hombre"] .btn, html[data-estilo="hombre"] .act, html[data-esti
 .estilo-btn { white-space: nowrap; }
 .auth { position: relative; }
 .auth .estilo-float { position: absolute; top: 10px; right: 12px; width: auto; }
+
+/* ===== Estilo «Lila»: lavanda con champán / oro rosa ===== */
+html[data-estilo="lila"] {
+  --bg: #f6f2fb;
+  --dot: #e6dcf3;
+  --surface: #ffffff;
+  --surface-2: #f8f4fc;
+  --text: #33224a;
+  --muted: #6f5d86;
+  --border: #e3d7f0;
+  --accent: #7c5a9e;
+  --accent-2: #9b7bbf;
+  --on-accent: #ffffff;
+  --hero-1: #a58bc9;
+  --hero-2: #6d4c91;
+  --green: #047857;
+  --green-bg: #ecfdf5;
+  --red: #c0262d;
+  --red-bg: #fef2f2;
+  --shadow: 0 6px 20px rgba(109, 76, 145, 0.12);
+  --focus: rgba(124, 90, 158, .2);
+  --overlay: rgba(35, 20, 50, .45);
+  --gold: #d4a59a;
+}
+@media (prefers-color-scheme: dark) {
+  html[data-estilo="lila"] {
+    --bg: #1a1220;
+    --dot: #2a1d33;
+    --surface: #24182c;
+    --surface-2: #2c1f36;
+    --text: #f3eaf8;
+    --muted: #c3aed2;
+    --border: #3d2b4a;
+    --accent: #e3b5a4;
+    --accent-2: #efc9bb;
+    --on-accent: #2a1520;
+    --hero-1: #4a2d5e;
+    --hero-2: #2a1838;
+    --green: #34d399;
+    --green-bg: #0f2a22;
+    --red: #f87171;
+    --red-bg: #3a1518;
+    --shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+    --focus: rgba(227, 181, 164, .25);
+    --overlay: rgba(10, 5, 15, .6);
+    --gold: #e3b5a4;
+  }
+}
+html[data-estilo="lila"] body { background-image: radial-gradient(var(--dot) 1px, transparent 1px); background-size: 22px 22px; }
+html[data-estilo="lila"] .hero { border-bottom: 3px solid var(--gold); }
+html[data-estilo="lila"] .hero .big { color: #fbe3d8; }
+html[data-estilo="lila"] .chip.on { color: #3b2030; background: #f3cfc2; }
+html[data-estilo="lila"] .brand { letter-spacing: .3px; }
+
+/* ===== Estilo «Ejecutivo»: negro carbón con esmeralda ===== */
+html[data-estilo="ejecutivo"] {
+  --bg: #f2f2f0;
+  --dot: #e2e2de;
+  --surface: #ffffff;
+  --surface-2: #f6f6f4;
+  --text: #18181b;
+  --muted: #5b5b63;
+  --border: #dcdcd8;
+  --accent: #18181b;
+  --accent-2: #3f3f46;
+  --on-accent: #ffffff;
+  --hero-1: #2a2a2e;
+  --hero-2: #0c0c0e;
+  --green: #047857;
+  --green-bg: #ecfdf5;
+  --red: #b91c1c;
+  --red-bg: #fef2f2;
+  --shadow: 0 6px 20px rgba(0, 0, 0, 0.10);
+  --focus: rgba(16, 185, 129, .22);
+  --overlay: rgba(0, 0, 0, .5);
+  --gold: #10b981;
+}
+@media (prefers-color-scheme: dark) {
+  html[data-estilo="ejecutivo"] {
+    --bg: #09090b;
+    --dot: #151518;
+    --surface: #131316;
+    --surface-2: #1a1a1e;
+    --text: #ececee;
+    --muted: #a1a1aa;
+    --border: #27272a;
+    --accent: #34d399;
+    --accent-2: #6ee7b7;
+    --on-accent: #04130d;
+    --hero-1: #1c1c20;
+    --hero-2: #050506;
+    --green: #34d399;
+    --green-bg: #0f2a22;
+    --red: #f87171;
+    --red-bg: #3a1518;
+    --shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+    --focus: rgba(52, 211, 153, .25);
+    --overlay: rgba(0, 0, 0, .65);
+    --gold: #34d399;
+  }
+}
+html[data-estilo="ejecutivo"] body { background-image: none; }
+html[data-estilo="ejecutivo"] .hero { border-bottom: 3px solid var(--gold); }
+html[data-estilo="ejecutivo"] .hero .big { color: #6ee7b7; letter-spacing: .3px; }
+html[data-estilo="ejecutivo"] .chip.on { color: #04130d; background: #6ee7b7; }
+html[data-estilo="ejecutivo"] .brand { letter-spacing: .5px; }
+html[data-estilo="ejecutivo"] .card, html[data-estilo="ejecutivo"] .stat { border-radius: 12px; }
+html[data-estilo="ejecutivo"] .btn, html[data-estilo="ejecutivo"] .act, html[data-estilo="ejecutivo"] .tab.on { border-radius: 8px; }
+
+/* ===== Selector de estilo ===== */
+.estilo-grp { font-size: .8rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; margin: 12px 2px 6px; }
+.estilo-opt { display: flex; align-items: center; gap: 12px; width: 100%; padding: 11px 12px; margin: 0 0 8px; background: var(--surface-2); color: var(--text); border: 1.5px solid var(--border); border-radius: 14px; text-align: left; }
+.estilo-opt.on { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus); }
+.estilo-opt .sw { width: 34px; height: 34px; border-radius: 50%; flex: none; border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--border); }
+.estilo-opt .nm { flex: 1; font-weight: 600; }
+.estilo-opt .ck { color: var(--accent); font-weight: 900; font-size: 1.1rem; min-width: 18px; text-align: right; }
