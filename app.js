@@ -1,6 +1,7 @@
 // Cuentas de Ventas — PWA con Firebase (Auth + Firestore)
 import { firebaseConfig } from "./firebase-config.js";
 import * as P from "./plan.js";
+import { openShare } from "./share.js";
 
 const OWNER_EMAIL = "dixonfrdez@gmail.com"; // dueño / admin principal
 const PAGO_DOC = "pagoVentas";
@@ -172,7 +173,8 @@ document.addEventListener("click", (ev) => {
   if (!ev.target.closest) return;
   const pk = ev.target.closest("[data-estilo-pick]");
   if (pk) { pickEstilo(pk.dataset.estiloPick); return; }
-  if (ev.target.closest("[data-estilo-toggle]")) sheetEstilo();
+  if (ev.target.closest("[data-estilo-toggle]")) { sheetEstilo(); return; }
+  if (ev.target.closest("[data-share]")) openShare({ key: "ventas", price: S.user ? S.pagoPrice : null, openSheet, toast });
 });
 
 // ---------- tasa automática ----------
@@ -341,7 +343,7 @@ async function onUser(user) {
     try { const a = await F.getDoc(F.doc(db, "config", "admins")); S.isAdmin = a.exists(); } catch { S.isAdmin = false; }
   }
   S.pago = P.cleanPago(null);
-  S.unsub.push(F.onSnapshot(F.doc(db, "config", PAGO_DOC), (s) => { S.pago = P.cleanPago(s.data()); scheduleRender(); }, () => {}));
+  S.unsub.push(F.onSnapshot(F.doc(db, "config", PAGO_DOC), (s) => { S.pago = P.cleanPago(s.data()); S.pagoPrice = Number(s.data()?.price) > 0 ? Number(s.data().price) : null; scheduleRender(); }, () => {}));
   // Escuchar cambios de mi perfil (si me aprueban o bloquean, se actualiza solo)
   S.unsub.push(F.onSnapshot(ref, (s) => {
     const before = S.profile?.status;
@@ -408,6 +410,7 @@ function renderAuth(msg = "", ok = "") {
       ${authMode === "login" ? `<div style="text-align:center;margin-top:8px"><button class="link" id="a-reset">¿Olvidaste tu clave?</button></div>` : `<p class="note" style="margin-top:10px">Al crear tu cuenta, el administrador debe aprobarte antes de que puedas usar la app.</p>`}
     </div>
     ${installBtn()}
+    <button class="btn sec share-open" data-share>📤 Compartir la app</button>
   </div>`;
   $app.querySelectorAll("[data-mode]").forEach((b) => b.onclick = () => { authMode = b.dataset.mode; renderAuth(); });
   const { auth, A } = S.fb;
@@ -562,7 +565,7 @@ function renderWaiting() {
       <p class="note">${blocked ? "El administrador te quitó el acceso. Habla con él si crees que es un error." : `Hola ${esc(S.profile?.name || "")}, tu cuenta (<b>${esc(S.user.email)}</b>) ya está creada. Cuando el administrador te apruebe, esta pantalla se abrirá sola.`}</p>
       ${S.isAdmin ? `<button class="btn" data-act="tab" data-tab="admin">Abrir panel de admin</button><div class="gap"></div>` : ""}
       <button class="btn sec" data-act="logout">Salir</button>
-    </div>${installBtn()}</div>`;
+    </div>${installBtn()}<button class="btn sec share-open" data-share>📤 Compartir la app</button></div>`;
   bindCommon();
 }
 
@@ -584,7 +587,7 @@ function render() {
   else if (S.tab === "admin" && S.isAdmin) body = viewAdmin();
   $app.innerHTML = `<div class="wrap">
     <div class="topbar"><div class="brand"><img src="icon-192.png" alt="">Cuentas de Ventas</div>
-      <div style="display:flex;align-items:center;gap:6px"><span class="who">${esc(S.profile?.name || S.user.email)}</span>${estiloBtn()}<button class="btn sec small" data-act="logout">Salir</button></div></div>
+      <div style="display:flex;align-items:center;gap:6px"><span class="who">${esc(S.profile?.name || S.user.email)}</span><button class="btn sec small share-top" data-share aria-label="Compartir la app">📤<span class="share-lbl"> Compartir</span></button>${estiloBtn()}<button class="btn sec small" data-act="logout">Salir</button></div></div>
     ${S.tab !== "admin" ? planBar() : ""}
     ${body}
   </div>
@@ -619,6 +622,7 @@ function viewInicio(calc) {
     <div class="stat"><div class="k">Mercancía en inventario</div><div class="v">${usd(t.inventario)}</div><div class="v2">${bsOnly(t.inventario)}</div></div>
   </div>
   <div class="card"><h3>Últimos movimientos</h3>${historyList(calc, 6)}</div>
+  <div class="card"><h3>📤 Compartir la app</h3><p class="note">Pásale el enlace o el QR a quien venda fiado. Tú la apruebas desde el panel 👑.</p><button class="btn" data-share>📤 Compartir la app</button></div>
   ${installBtn()}`;
 }
 

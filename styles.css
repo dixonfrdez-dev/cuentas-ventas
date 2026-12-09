@@ -369,3 +369,14 @@ html[data-estilo="ejecutivo"] .btn, html[data-estilo="ejecutivo"] .act, html[dat
 .estilo-opt .sw { width: 34px; height: 34px; border-radius: 50%; flex: none; border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--border); }
 .estilo-opt .nm { flex: 1; font-weight: 600; }
 .estilo-opt .ck { color: var(--accent); font-weight: 900; font-size: 1.1rem; min-width: 18px; text-align: right; }
+
+/* ---------- compartir la app ---------- */
+.share-qr { width: min(220px, 70vw); margin: 10px auto; padding: 8px; background: #fff; border-radius: 14px; border: 1px solid var(--border); box-sizing: border-box; }
+.share-qr svg { display: block; width: 100%; height: auto; }
+.share-link { text-align: center; font-weight: 700; color: var(--accent); word-break: break-all; font-size: .9rem; margin: 6px 0; }
+.share-msg { font-size: .84rem; line-height: 1.4; color: var(--muted); background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 10px; margin: 8px 0 12px; overflow-wrap: anywhere; }
+#ov .btn, #ov a.btn { margin-top: 8px; }
+a.btn.share-wa { display: block; text-align: center; text-decoration: none; box-sizing: border-box; background: #25d366; color: #062e16; }
+.share-open { margin-top: 10px; }
+.share-top { white-space: nowrap; }
+@media (max-width: 400px) { .share-lbl { display: none; } }
