@@ -68,9 +68,17 @@ const tsToMs = (v) => (v && typeof v.toMillis === "function" ? v.toMillis() : ty
 
 // ---------- cálculos (puros, testeables) ----------
 /** Recorre compras y ventas en orden y calcula costo promedio, ganancia por venta e inventario. */
-export function compute({ products = [], purchases = [], sales = [], customers = [], payments = [] }) {
+/** base (opcional) = estado guardado de todo lo anterior a base.asOf: { asOf, prod: {id: {qty,cost,bought,sold,n}}, debts: {id: {f,p,n}} }.
+ *  Así la app solo escucha lo reciente y el inventario, el costo promedio y las deudas siguen exactos. */
+export function compute({ products = [], purchases = [], sales = [], customers = [], payments = [] }, base = null) {
   const prod = {};
-  for (const p of products) prod[p.id] = { ...p, qty: 0, cost: 0, bought: 0, sold: 0 };
+  const asOf = base ? Number(base.asOf) || 0 : -Infinity;
+  if (base) {
+    for (const [id, b] of Object.entries(base.prod || {})) prod[id] = { id, name: b.n || "Producto", qty: Number(b.qty) || 0, cost: Number(b.cost) || 0, bought: Number(b.bought) || 0, sold: Number(b.sold) || 0 };
+    const after = (x) => !((x.at || 0) < asOf);
+    purchases = purchases.filter(after); sales = sales.filter(after); payments = payments.filter(after);
+  }
+  for (const p of products) prod[p.id] = { ...p, qty: 0, cost: 0, bought: 0, sold: 0, ...(prod[p.id] ? { qty: prod[p.id].qty, cost: prod[p.id].cost, bought: prod[p.id].bought, sold: prod[p.id].sold } : {}) };
   const events = [
     ...purchases.map((x) => ({ t: "c", x })),
     ...sales.map((x) => ({ t: "v", x })),
@@ -94,7 +102,8 @@ export function compute({ products = [], purchases = [], sales = [], customers =
     }
   }
   const debts = {};
-  for (const c of customers) debts[c.id] = { ...c, fiado: 0, paid: 0, balance: 0 };
+  if (base) for (const [id, b] of Object.entries(base.debts || {})) debts[id] = { id, name: b.n || "Cliente", fiado: Number(b.f) || 0, paid: Number(b.p) || 0, balance: 0 };
+  for (const c of customers) debts[c.id] = { ...c, fiado: debts[c.id]?.fiado || 0, paid: debts[c.id]?.paid || 0, balance: 0 };
   for (const s of sales) if (s.type === "fiado" && s.customerId) {
     const d = debts[s.customerId] || (debts[s.customerId] = { id: s.customerId, name: s.customerName || "Cliente", fiado: 0, paid: 0, balance: 0 });
     d.fiado += s.qty * s.unitPrice;
@@ -105,6 +114,25 @@ export function compute({ products = [], purchases = [], sales = [], customers =
   }
   for (const d of Object.values(debts)) d.balance = r2(d.fiado - d.paid);
   return { prod, saleInfo, debts };
+}
+
+/** Pasa a la base todo lo que hay entre base.asOf y newAsOf (los documentos ya vienen filtrados por fecha). */
+export function rollBase(base, { purchases = [], sales = [], payments = [] }, newAsOf) {
+  const c = compute({ products: [], purchases, sales, customers: [], payments }, base && !base.reset ? base : null);
+  const r6 = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
+  const prod = {}, debts = {};
+  for (const [id, p] of Object.entries(c.prod)) prod[id] = { qty: r6(p.qty), cost: r6(p.cost), bought: r6(p.bought), sold: r6(p.sold), n: p.name || "Producto" };
+  for (const [id, d] of Object.entries(c.debts)) debts[id] = { f: r6(d.fiado), p: r6(d.paid), n: d.name || "Cliente" };
+  return { asOf: newAsOf, prod, debts };
+}
+/** Desde cuándo se escucha en vivo: inicio de la semana (lunes) o ayer, lo que sea antes (hora de Venezuela). */
+const keyMs = (key) => Date.parse(key + "T00:00:00-04:00");
+export function windowStart(now = Date.now()) { return Math.min(keyMs(weekStartKey(now)), keyMs(dayKey(now - 864e5))); }
+export function periodStart(period, now = Date.now()) {
+  if (period === "hoy") return keyMs(dayKey(now));
+  if (period === "semana") return keyMs(weekStartKey(now));
+  if (period === "mes") return keyMs(dayKey(now).slice(0, 7) + "-01");
+  return 0;
 }
 
 export function totals(data, calc, period) {
@@ -127,7 +155,47 @@ const S = {
   data: { products: [], purchases: [], sales: [], customers: [], payments: [] },
   tasa: 0, rateSource: "manual", rateDate: null, manualTasa: 0, rateErr: false, rateLoading: false, period: "hoy", tab: "inicio", unsub: [], adminUsers: [], adminUnsub: null,
   deferredPrompt: null,
+  cutoff: 0, base: null, old: null, oldLoading: false,
 };
+// Lo que crece todos los días se escucha solo desde el lunes/ayer; lo viejo se carga una vez cuando hace falta.
+const GROW = ["purchases", "sales", "payments"];
+const baseReady = () => !!(S.base && !S.base.reset && S.base.asOf >= S.cutoff);
+/** Datos para las cuentas: si ya se cargó todo el historial, todo junto; si no, lo reciente + la base. */
+function D() {
+  if (!S.old) return S.data;
+  const m = (c) => [...S.old[c].filter((x) => !((x.at || 0) >= S.cutoff)), ...S.data[c]];
+  return { ...S.data, purchases: m("purchases"), sales: m("sales"), payments: m("payments") };
+}
+const computeNow = () => (S.old ? compute(D()) : compute(S.data, baseReady() ? S.base : null));
+let oldP = null, oldFailAt = 0;
+function loadOld() {
+  if (S.old) return Promise.resolve();
+  if (oldP) return oldP;
+  if (Date.now() - oldFailAt < 60000) return Promise.reject(new Error("reintenta luego"));
+  const { F } = S.fb, uid = S.user.uid; S.oldLoading = true; scheduleRender();
+  oldP = Promise.all(GROW.map((c) => F.getDocs(F.query(userCol(c), F.where("at", "<", S.cutoff))).then((qs) => [c, qs.docs.map((d) => ({ id: d.id, ...d.data() }))])))
+    .then((pairs) => { if (S.user?.uid === uid) S.old = Object.fromEntries(pairs); })
+    .catch((e) => { console.error(e); oldFailAt = Date.now(); toast("No se pudo cargar el historial (¿sin internet?)"); throw e; })
+    .finally(() => { oldP = null; S.oldLoading = false; scheduleRender(); });
+  return oldP;
+}
+let baseBusy = false;
+async function ensureBase() {
+  if (baseBusy || baseReady() || !S.user || !canUse()) return;
+  baseBusy = true;
+  const { F } = S.fb, uid = S.user.uid, to = S.cutoff;
+  const start = S.base && !S.base.reset ? S.base : null, from = start ? Number(start.asOf) || 0 : 0;
+  try {
+    const get = F.getDocsFromServer || F.getDocs; // del servidor: el caché del teléfono ya no tiene lo viejo completo
+    const q = (c) => get(F.query(userCol(c), ...(from > 0 ? [F.where("at", ">=", from)] : []), F.where("at", "<", to))).then((qs) => qs.docs.map((d) => ({ id: d.id, ...d.data() })));
+    const [purchases, sales, payments] = await Promise.all(GROW.map(q));
+    if (S.user?.uid !== uid) return;
+    const nb = rollBase(start, { purchases, sales, payments }, to);
+    S.base = nb; scheduleRender();
+    if (!readOnly()) F.setDoc(settingsRef(), { base: nb }, { mergeFields: ["base"] }).catch(() => {});
+  } catch (e) { console.warn("base", e); }
+  finally { baseBusy = false; }
+}
 const money = (n) => `${usd(n)}${S.tasa > 0 ? ` · ${bs(n * S.tasa)}` : ""}`;
 const bsOnly = (n) => (S.tasa > 0 ? bs(n * S.tasa) : "Pon la tasa para ver Bs");
 // Bs de un registro: usa la tasa guardada en ese registro (histórica); si no tiene, la actual.
@@ -286,7 +354,7 @@ const configured = firebaseConfig && firebaseConfig.apiKey && !/PEGA_AQUI/.test(
 async function boot() {
   if (!configured) return renderNotConfigured();
   try {
-    const [appMod, authMod, fsMod] = await Promise.all([
+    const [appMod, authMod, fsMod] = globalThis.__CV_FAKE_SDK || await Promise.all([
       import(`${SDK}/firebase-app.js`),
       import(`${SDK}/firebase-auth.js`),
       import(`${SDK}/firebase-firestore.js`),
@@ -363,8 +431,10 @@ function startDataIfAllowed() {
   if (!canUse()) return;
   const { db, F } = S.fb;
   const uid = S.user.uid;
+  S.cutoff = windowStart(Date.now()); S.base = null; S.old = null;
   for (const col of ["products", "purchases", "sales", "customers", "payments"]) {
-    dataUnsub.push(F.onSnapshot(F.collection(db, "users", uid, col), (qs) => {
+    const ref = GROW.includes(col) ? F.query(F.collection(db, "users", uid, col), F.where("at", ">=", S.cutoff)) : F.collection(db, "users", uid, col);
+    dataUnsub.push(F.onSnapshot(ref, (qs) => {
       S.data[col] = qs.docs.map((d) => ({ id: d.id, ...d.data() }));
       scheduleRender();
     }, (e) => { console.error(col, e); toast("Sin permiso para leer datos: " + (e.code || "")); }));
@@ -377,6 +447,8 @@ function startDataIfAllowed() {
     S.rateDate = d.rateDate || null;
     S.manualTasa = Number(d.manualTasa) || (S.rateSource === "manual" ? S.tasa : 0);
     if (Object.prototype.hasOwnProperty.call(ESTILOS, d.estilo) && d.estilo !== estilo && !readOnly()) applyEstilo(d.estilo);
+    if (d.base && typeof d.base === "object" && Number.isFinite(Number(d.base.asOf)) && (d.base.reset || !S.base || S.base.reset || Number(d.base.asOf) >= S.base.asOf)) S.base = { asOf: Number(d.base.asOf), prod: d.base.prod || {}, debts: d.base.debts || {}, reset: !!d.base.reset };
+    ensureBase();
     if (S.rateSource !== "manual" && (!rateInit || prevSrc !== S.rateSource)) refreshRate();
     rateInit = true;
     scheduleRender();
@@ -490,9 +562,11 @@ function sheetPago() {
     : `<p class="note">${p.wasPaid ? "Tu suscripción venció" : "Tu prueba terminó"}. Puedes ver tus datos, pero para anotar necesitas pagar:</p>`;
   openSheet("💳 Suscripción", head + payInfoHtml() + `<button class="btn sec" data-close>Cerrar</button>`);
 }
-function exportJson() {
+async function exportJson() {
+  try { await loadOld(); } catch { return; }
+  const D0 = D();
   const strip = (arr) => (arr || []).map((o) => { const c = { ...o }; for (const k of Object.keys(c)) { const v = c[k]; if (v && typeof v.toMillis === "function") c[k] = v.toMillis(); } return c; });
-  const data = { app: "cuentas-de-ventas", version: 1, exportedAt: Date.now(), tasa: S.tasa, products: strip(S.data.products), purchases: strip(S.data.purchases), sales: strip(S.data.sales), customers: strip(S.data.customers), payments: strip(S.data.payments) };
+  const data = { app: "cuentas-de-ventas", version: 1, exportedAt: Date.now(), tasa: S.tasa, products: strip(D0.products), purchases: strip(D0.purchases), sales: strip(D0.sales), customers: strip(D0.customers), payments: strip(D0.payments) };
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }));
   a.download = `cuentas-de-ventas-${dayKey(Date.now())}.json`;
@@ -610,7 +684,7 @@ function render() {
   if (!S.user) return renderAuth();
   if (!S.profile) return;
   if (!canUse() && !(S.isAdmin && S.tab === "admin")) return renderWaiting();
-  const calc = compute(S.data);
+  const calc = computeNow();
   const tabs = [
     ["inicio", "🏠", "Inicio"], ["inventario", "🥐", "Inventario"], ["fiados", "📒", "Fiados"], ["historial", "🧾", "Historial"],
     ...(S.isAdmin ? [["admin", "👑", "Admin"]] : []),
@@ -633,12 +707,14 @@ function render() {
 }
 
 function viewInicio(calc) {
-  const t = totals(S.data, calc, S.period);
+  const need = !S.old && periodStart(S.period) < S.cutoff;
+  if (need) loadOld().catch(() => {});
+  const t = totals(D(), calc, S.period);
   const per = { hoy: "Hoy", semana: "Esta semana", mes: "Este mes", todo: "Todo" };
   return `
   <div class="card hero">
     <div class="chips">${Object.entries(per).map(([k, l]) => `<button class="chip ${S.period === k ? "on" : ""}" data-act="period" data-p="${k}">${l}</button>`).join("")}</div>
-    <div class="label">Ganancia · ${per[S.period]}</div>
+    <div class="label">Ganancia · ${per[S.period]}</div>${need ? `<div class="sub">${S.oldLoading ? "⏳ Cargando días anteriores…" : "Sin internet: faltan días anteriores."}</div>` : ""}
     <div class="big">${t.ganancia >= 0 ? "+" : "−"}${usd(Math.abs(t.ganancia))}</div>
     <div class="sub">${S.tasa > 0 ? bs(t.ganancia * S.tasa) : "Pon la tasa para ver en Bs"}</div>
     <div class="hero-row"><span class="rate-line">${rateLine()}</span><span class="rate-btns">${S.rateSource !== "manual" ? `<button class="btn-ghost-w" data-act="rate-refresh" ${S.rateLoading ? "disabled" : ""}>↻ Actualizar</button>` : ""}<button class="btn-ghost-w" data-act="tasa">${S.tasa > 0 ? "Cambiar tasa" : "Poner tasa"}</button></span></div>
@@ -675,7 +751,7 @@ function viewInventario(calc) {
 function viewFiados(calc) {
   const list = Object.values(calc.debts).sort((a, b) => b.balance - a.balance);
   const total = list.reduce((a, d) => a + Math.max(0, d.balance), 0);
-  return `<div class="card hero"><div class="label">Te deben en total</div><div class="big">${usd(total)}</div><div class="sub">${S.tasa > 0 ? bs(total * S.tasa) : ""}</div></div>
+  return `<div class="card hero"><div class="label">Te deben en total</div><div class="big">${usd(total)}</div><div class="sub">${S.tasa > 0 ? bs(total * S.tasa) : ""}</div>${S.old || baseReady() ? "" : `<div class="sub">⏳ Sumando lo de semanas anteriores… (necesita internet)</div>`}</div>
   <div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><h2 style="margin:0">📒 Clientes</h2><button class="btn small" data-act="cliente">+ Persona</button></div>
   ${list.length ? `<div class="list">${list.map((d) => `<div class="row tap ${d.balance > 0.004 ? "fiado" : "sale"}" data-act="cliente-ver" data-id="${esc(d.id)}">
     <div class="l"><div class="t">${esc(d.name)}</div><div class="s">Fiado ${usd(d.fiado)} · pagó ${usd(d.paid)}</div></div>
@@ -685,7 +761,7 @@ function viewFiados(calc) {
 }
 
 function opsSorted() {
-  const d = S.data;
+  const d = D();
   return [
     ...d.purchases.map((x) => ({ k: "compra", x })),
     ...d.sales.map((x) => ({ k: x.type === "fiado" ? "fiado" : "venta", x })),
@@ -715,7 +791,8 @@ function historyList(calc, limit, withDel = false) {
   return ops.length ? `<div class="list">${ops.map((o) => opRow(o, calc, withDel)).join("")}</div>` : `<div class="empty">Aún no hay movimientos.</div>`;
 }
 function viewHistorial(calc) {
-  return `<div class="card"><h2>🧾 Historial</h2><p class="note" style="margin-top:-4px">Si te equivocaste, toca «borrar» y anótalo de nuevo.</p>${historyList(calc, 0, true)}</div>`;
+  return `<div class="card"><h2>🧾 Historial</h2><p class="note" style="margin-top:-4px">Si te equivocaste, toca «borrar» y anótalo de nuevo.</p>${historyList(calc, 0, true)}
+    ${S.old ? "" : `<div class="gap"></div><button class="btn sec" data-act="hist-full" ${S.oldLoading ? "disabled" : ""}>${S.oldLoading ? "⏳ Cargando…" : "📜 Ver lo de semanas anteriores"}</button>`}</div>`;
 }
 
 // ---------- admin ----------
@@ -891,7 +968,7 @@ async function ensureCustomer(selId, newName) {
 
 function sheetVenta(type = "contado", custId) {
   if (!S.data.products.length) { toast("Primero anota una compra para tener productos"); return sheetCompra(); }
-  const calc = compute(S.data);
+  const calc = computeNow();
   openSheet(type === "fiado" ? "📒 Fiar" : "💵 Vender", `
     <div class="seg"><button data-ty="contado" class="g ${type === "contado" ? "on" : ""}">Contado</button><button data-ty="fiado" class="r ${type === "fiado" ? "on" : ""}">Fiado</button></div>
     <label class="f" for="f-prod">Producto</label><select id="f-prod" class="in">${productOptions(S.data.products[0]?.id)}</select>
@@ -944,7 +1021,7 @@ function sheetVenta(type = "contado", custId) {
 }
 
 function sheetAbono(custId) {
-  const calc = compute(S.data);
+  const calc = computeNow();
   const deb = Object.values(calc.debts).filter((d) => d.balance > 0.004).sort((a, b) => a.name.localeCompare(b.name));
   if (!deb.length) { toast("Nadie te debe ahora mismo"); return; }
   const sel = custId && deb.find((d) => d.id === custId) ? custId : deb[0].id;
@@ -988,14 +1065,16 @@ function sheetCliente() {
 }
 
 function sheetClienteVer(id) {
-  const calc = compute(S.data); const d = calc.debts[id]; if (!d) return;
+  const calc = computeNow(); const d = calc.debts[id]; if (!d) return;
   const ops = opsSorted().filter((o) => (o.k === "fiado" && o.x.customerId === id) || (o.k === "abono" && o.x.customerId === id));
   const c = S.data.customers.find((x) => x.id === id);
   openSheet(esc(d.name), `${c?.phone ? `<p class="note">📞 ${esc(c.phone)}</p>` : ""}
     <div class="stats" style="margin-top:8px"><div class="stat"><div class="k">Debe</div><div class="v ${d.balance > 0.004 ? "red" : "green"}">${usd(Math.max(0, d.balance))}</div><div class="v2">${bsOnly(Math.max(0, d.balance))}</div></div>
     <div class="stat"><div class="k">Pagó en total</div><div class="v green">${usd(d.paid)}</div><div class="v2">de ${usd(d.fiado)} fiado</div></div></div>
     <div class="two"><button class="btn red-b" id="c-fiar">📒 Fiarle</button><button class="btn green-b" id="c-abono" ${d.balance > 0.004 ? "" : "disabled"}>💰 Abono</button></div>
-    <div class="gap"></div>${ops.length ? `<div class="list">${ops.map((o) => opRow(o, calc, false)).join("")}</div>` : `<div class="empty">Sin movimientos.</div>`}`);
+    <div class="gap"></div>${ops.length ? `<div class="list">${ops.map((o) => opRow(o, calc, false)).join("")}</div>` : `<div class="empty">Sin movimientos.</div>`}
+    ${!S.old && S.base?.debts?.[id] ? `<div class="gap"></div><button class="btn sec" id="c-old">📜 Ver movimientos anteriores</button>` : ""}`);
+  const co = document.getElementById("c-old"); if (co) co.onclick = async () => { co.disabled = true; co.textContent = "⏳ Cargando…"; try { await loadOld(); sheetClienteVer(id); } catch { co.disabled = false; co.textContent = "📜 Ver movimientos anteriores"; } };
   document.getElementById("c-fiar").onclick = () => sheetVenta("fiado", id);
   document.getElementById("c-abono").onclick = () => sheetAbono(id);
 }
@@ -1010,6 +1089,7 @@ function bindCommon() {
       else if (a === "install") doInstall();
       else if (a === "tab") { S.tab = el.dataset.tab; render(); window.scrollTo(0, 0); }
       else if (a === "period") { S.period = el.dataset.p; render(); }
+      else if (a === "hist-full") { loadOld().catch(() => {}); }
       else if (a === "tasa") sheetTasa();
       else if (a === "rate-refresh") refreshRate({ manualClick: true });
       else if (a === "compra") sheetCompra();
@@ -1024,7 +1104,14 @@ function bindCommon() {
       else if (a === "borrar") {
         const col = { compra: "purchases", venta: "sales", fiado: "sales", abono: "payments" }[el.dataset.k];
         if (!confirm("¿Borrar este movimiento? Las cuentas se recalculan.")) return;
-        try { await S.fb.F.deleteDoc(S.fb.F.doc(S.fb.db, "users", S.user.uid, col, el.dataset.id)); toast("Borrado"); }
+        const x = (D()[col] || []).find((o) => o.id === el.dataset.id);
+        try {
+          await S.fb.F.deleteDoc(S.fb.F.doc(S.fb.db, "users", S.user.uid, col, el.dataset.id));
+          if (S.old) S.old[col] = S.old[col].filter((o) => o.id !== el.dataset.id);
+          // movimiento viejo: ya estaba dentro de la base → se recalcula desde cero (una sola vez)
+          if (x && S.base && (x.at || 0) < S.base.asOf) { S.base = { ...S.base, reset: true }; S.fb.F.setDoc(settingsRef(), { base: { reset: true } }, { merge: true }).catch(() => {}); ensureBase(); }
+          toast("Borrado");
+        }
         catch (e) { toast("No se pudo borrar: " + (e.code || "")); }
       } else if (a === "st") {
         const st = el.dataset.st;
@@ -1046,4 +1133,5 @@ function bindCommon() {
   });
 }
 
+export const __test = { S, render, loadOld, ensureBase, D };
 boot();
