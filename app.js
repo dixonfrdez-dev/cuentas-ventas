@@ -156,7 +156,7 @@ export function totals(data, calc, period) {
 const S = {
   fb: null, user: null, profile: null, isAdmin: false,
   data: { products: [], purchases: [], sales: [], customers: [], payments: [], expenses: [] },
-  tasa: 0, rateSource: "manual", rateDate: null, manualTasa: 0, rateErr: false, rateLoading: false, period: "hoy", tab: "inicio", unsub: [], adminUsers: [], adminUnsub: null,
+  cobro: cleanCobro({}), tasa: 0, rateSource: "manual", rateDate: null, manualTasa: 0, rateErr: false, rateLoading: false, period: "hoy", tab: "inicio", unsub: [], adminUsers: [], adminUnsub: null,
   deferredPrompt: null,
   cutoff: 0, base: null, old: null, oldLoading: false,
 };
@@ -249,6 +249,27 @@ document.addEventListener("click", (ev) => {
 });
 
 // ---------- tasa automática ----------
+// ---------- cobro por WhatsApp ----------
+export function cleanCobro(d) {
+  const t = (v, n = 60) => String(v ?? "").trim().slice(0, n);
+  const pm = d?.pm || {}, tr = d?.tr || {};
+  return { pm: { banco: t(pm.banco), tel: t(pm.tel, 20), ci: t(pm.ci, 20) }, tr: { banco: t(tr.banco), cuenta: t(tr.cuenta, 30), titular: t(tr.titular), ci: t(tr.ci, 20) }, nota: t(d?.nota, 200) };
+}
+export const hasPm = (c) => !!(c && c.pm && (c.pm.tel || c.pm.banco || c.pm.ci));
+export const hasTr = (c) => !!(c && c.tr && (c.tr.cuenta || c.tr.banco));
+export function cobroWaMessage({ name, balance, tasa = 0, tasaLabel = "la tasa", deuda = true, pm = false, tr = false, cobro = {} }) {
+  const f2 = (n) => n.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const b = Math.round(Math.max(0, Number(balance) || 0) * 100) / 100;
+  const L = [`Hola ${String(name || "").trim()} 👋`];
+  if (deuda && b > 0) L.push(`Te recuerdo que tienes pendiente *$${f2(b)}*` + (tasa > 0 ? ` (Bs ${f2(b * tasa)} a ${tasaLabel} de hoy)` : "") + ".");
+  const c = cleanCobro(cobro);
+  if (pm && hasPm(c)) { L.push("", "📲 *Pago Móvil*"); if (c.pm.banco) L.push(`Banco: ${c.pm.banco}`); if (c.pm.tel) L.push(`Teléfono: ${c.pm.tel}`); if (c.pm.ci) L.push(`Cédula: ${c.pm.ci}`); }
+  if (tr && hasTr(c)) { L.push("", "🏦 *Transferencia*"); if (c.tr.banco) L.push(`Banco: ${c.tr.banco}`); if (c.tr.cuenta) L.push(`Cuenta: ${c.tr.cuenta}`); if (c.tr.titular) L.push(`Titular: ${c.tr.titular}`); if (c.tr.ci) L.push(`Cédula: ${c.tr.ci}`); }
+  if ((pm || tr) && c.nota) L.push("", c.nota);
+  L.push("", (pm || tr) ? "Cuando pagues me mandas el comprobante por aquí. ¡Gracias! 🙏" : "Cuando puedas me avisas. ¡Gracias! 🙏");
+  return L.join("\n");
+}
+
 export const RATE_SOURCES = {
   manual: { label: "Manual", short: "Tasa manual" },
   bcv_usd: { label: "Dólar BCV", short: "Dólar BCV", url: "https://ve.dolarapi.com/v1/dolares", fuente: "oficial" },
@@ -448,6 +469,7 @@ function startDataIfAllowed() {
     S.tasa = Number(d.tasa) || 0;
     S.rateSource = RATE_SOURCES[d.rateSource] ? d.rateSource : "manual";
     S.rateDate = d.rateDate || null;
+    S.cobro = cleanCobro(d.cobro);
     S.manualTasa = Number(d.manualTasa) || (S.rateSource === "manual" ? S.tasa : 0);
     if (Object.prototype.hasOwnProperty.call(ESTILOS, d.estilo) && d.estilo !== estilo && !readOnly()) applyEstilo(d.estilo);
     if (d.base && typeof d.base === "object" && Number.isFinite(Number(d.base.asOf)) && (d.base.reset || !S.base || S.base.reset || Number(d.base.asOf) >= S.base.asOf)) S.base = { asOf: Number(d.base.asOf), prod: d.base.prod || {}, debts: d.base.debts || {}, reset: !!d.base.reset };
@@ -575,7 +597,7 @@ async function exportJson() {
   a.download = `cuentas-de-ventas-${dayKey(Date.now())}.json`;
   document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
 }
-const WRITE_ACTS = new Set(["compra", "venta", "abono", "cliente", "borrar", "tasa", "gasto"]);
+const WRITE_ACTS = new Set(["compra", "venta", "abono", "cliente", "borrar", "tasa", "gasto", "datos-pago"]);
 function planPill(x) {
   if ((x.email || "").toLowerCase() === OWNER_EMAIL) return `<span class="tag g">Dueño · gratis</span>`;
   if ((x.status || "pendiente") !== "aprobado") return "";
@@ -757,6 +779,7 @@ function viewFiados(calc) {
   const total = list.reduce((a, d) => a + Math.max(0, d.balance), 0);
   return `<div class="card hero"><div class="label">Te deben en total</div><div class="big">${usd(total)}</div><div class="sub">${S.tasa > 0 ? bs(total * S.tasa) : ""}</div>${S.old || baseReady() ? "" : `<div class="sub">⏳ Sumando lo de semanas anteriores… (necesita internet)</div>`}</div>
   <div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><h2 style="margin:0">📒 Clientes</h2><button class="btn small" data-act="cliente">+ Persona</button></div>
+  <button class="btn small sec" data-act="datos-pago" style="margin-bottom:10px">💳 Mis datos de pago ${hasPm(S.cobro) || hasTr(S.cobro) ? "✅" : "(para cobrar por WhatsApp)"}</button>
   ${list.length ? `<div class="list">${list.map((d) => `<div class="row tap ${d.balance > 0.004 ? "fiado" : "sale"}" data-act="cliente-ver" data-id="${esc(d.id)}">
     <div class="l"><div class="t">${esc(d.name)}</div><div class="s">Fiado ${usd(d.fiado)} · pagó ${usd(d.paid)}</div></div>
     <div class="r">${d.balance > 0.004 ? `<div class="a red">Debe ${usd(d.balance)}</div><div class="s">${S.tasa > 0 ? bs(d.balance * S.tasa) : ""}</div>` : `<span class="tag g">Al día</span>`}</div></div>`).join("")}</div>`
@@ -965,13 +988,13 @@ function customerOptions(selId) {
   const cs = [...S.data.customers].sort((a, b) => a.name.localeCompare(b.name));
   return cs.map((c) => `<option value="${esc(c.id)}" ${c.id === selId ? "selected" : ""}>${esc(c.name)}</option>`).join("") + `<option value="__new">+ Persona nueva…</option>`;
 }
-async function ensureCustomer(selId, newName) {
+async function ensureCustomer(selId, newName, phone = "") {
   if (selId && selId !== "__new") return S.data.customers.find((c) => c.id === selId);
   const name = newName.trim();
   if (!name) throw new Error("Escribe el nombre de la persona.");
   const exist = S.data.customers.find((c) => c.name.toLowerCase() === name.toLowerCase());
   if (exist) return exist;
-  const ref = await S.fb.F.addDoc(userCol("customers"), { name, createdAt: S.fb.F.serverTimestamp() });
+  const ref = await S.fb.F.addDoc(userCol("customers"), { name, phone: String(phone || "").trim(), createdAt: S.fb.F.serverTimestamp() });
   return { id: ref.id, name };
 }
 
@@ -986,7 +1009,8 @@ function sheetVenta(type = "contado", custId) {
     <div class="two"><div>${numField("f-qty", "Cantidad", "Ej: 20")}</div><div>${numField("f-price", "Precio c/u ($)", "Ej: 2,50")}</div></div>
     <div id="f-custwrap" class="${type === "fiado" ? "" : "hidden"}">
       <label class="f" for="f-cust">¿A quién le fías?</label><select id="f-cust" class="in">${customerOptions(custId)}</select>
-      <div id="f-cnewwrap"><label class="f" for="f-cnew">Nombre</label><input id="f-cnew" class="in" placeholder="Ej: Sra. Carmen"></div>
+      <div id="f-cnewwrap"><label class="f" for="f-cnew">Nombre</label><input id="f-cnew" class="in" placeholder="Ej: Sra. Carmen">
+        <label class="f" for="f-ctel">WhatsApp (opcional)</label><input id="f-ctel" class="in" type="tel" inputmode="tel" placeholder="0414-0000000"></div>
     </div>
     <div class="preview" id="f-prev"></div>
     <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar</button>`);
@@ -1022,7 +1046,7 @@ function sheetVenta(type = "contado", custId) {
     try {
       const p = await ensureProduct(val("f-prod"), val("f-new"));
       const docData = { productId: p.id, productName: p.name, qty: q, unitPrice: pr, type: ty, tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() };
-      if (ty === "fiado") { const c = await ensureCustomer(val("f-cust"), val("f-cnew")); docData.customerId = c.id; docData.customerName = c.name; }
+      if (ty === "fiado") { const c = await ensureCustomer(val("f-cust"), val("f-cnew"), val("f-ctel")); docData.customerId = c.id; docData.customerName = c.name; }
       await S.fb.F.addDoc(userCol("sales"), docData);
       closeSheet(); toast(ty === "fiado" ? `Fiado anotado: ${usd(q * pr)}` : `Venta guardada: ${usd(q * pr)}`);
     } catch (e) { btn.disabled = false; err.textContent = e.message || String(e); }
@@ -1102,7 +1126,7 @@ function sheetGasto() {
 
 function sheetCliente() {
   openSheet("+ Persona", `<label class="f" for="f-cnew">Nombre</label><input id="f-cnew" class="in" placeholder="Ej: Sra. Carmen">
-    <label class="f" for="f-tel">Teléfono (opcional)</label><input id="f-tel" class="in" inputmode="tel" placeholder="0414-0000000">
+    <label class="f" for="f-tel">WhatsApp (opcional)</label><input id="f-tel" class="in" type="tel" inputmode="tel" placeholder="0414-0000000">
     <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar</button>`);
   document.getElementById("f-ok").onclick = async () => {
     const name = val("f-cnew").trim(); if (!name) return (document.getElementById("f-err").textContent = "Escribe el nombre.");
@@ -1115,15 +1139,71 @@ function sheetClienteVer(id) {
   const calc = computeNow(); const d = calc.debts[id]; if (!d) return;
   const ops = opsSorted().filter((o) => (o.k === "fiado" && o.x.customerId === id) || (o.k === "abono" && o.x.customerId === id));
   const c = S.data.customers.find((x) => x.id === id);
-  openSheet(esc(d.name), `${c?.phone ? `<p class="note">📞 ${esc(c.phone)}</p>` : ""}
+  openSheet(esc(d.name), `<p class="note">${c?.phone ? `💬 WhatsApp: ${esc(c.phone)}` : "Sin WhatsApp guardado"} · <a href="#" id="c-edit">✏️ Editar</a></p>
     <div class="stats" style="margin-top:8px"><div class="stat"><div class="k">Debe</div><div class="v ${d.balance > 0.004 ? "red" : "green"}">${usd(Math.max(0, d.balance))}</div><div class="v2">${bsOnly(Math.max(0, d.balance))}</div></div>
     <div class="stat"><div class="k">Pagó en total</div><div class="v green">${usd(d.paid)}</div><div class="v2">de ${usd(d.fiado)} fiado</div></div></div>
     <div class="two"><button class="btn red-b" id="c-fiar">📒 Fiarle</button><button class="btn green-b" id="c-abono" ${d.balance > 0.004 ? "" : "disabled"}>💰 Abono</button></div>
+    ${d.balance > 0.004 ? `<div class="gap"></div><button class="btn sec" id="c-wa">💬 Cobrar por WhatsApp</button>` : ""}
     <div class="gap"></div>${ops.length ? `<div class="list">${ops.map((o) => opRow(o, calc, false)).join("")}</div>` : `<div class="empty">Sin movimientos.</div>`}
     ${!S.old && S.base?.debts?.[id] ? `<div class="gap"></div><button class="btn sec" id="c-old">📜 Ver movimientos anteriores</button>` : ""}`);
   const co = document.getElementById("c-old"); if (co) co.onclick = async () => { co.disabled = true; co.textContent = "⏳ Cargando…"; try { await loadOld(); sheetClienteVer(id); } catch { co.disabled = false; co.textContent = "📜 Ver movimientos anteriores"; } };
   document.getElementById("c-fiar").onclick = () => sheetVenta("fiado", id);
   document.getElementById("c-abono").onclick = () => sheetAbono(id);
+  document.getElementById("c-edit").onclick = (e) => { e.preventDefault(); if (readOnly()) return sheetPago(); sheetClienteEdit(id); };
+  const cw = document.getElementById("c-wa"); if (cw) cw.onclick = () => sheetCobrarWa(id);
+}
+
+function sheetClienteEdit(id) {
+  const c = S.data.customers.find((x) => x.id === id); const name = c?.name || computeNow().debts[id]?.name || "";
+  openSheet("✏️ Editar persona", `<label class="f" for="f-ename">Nombre</label><input id="f-ename" class="in" value="${esc(name)}">
+    <label class="f" for="f-etel">WhatsApp (opcional)</label><input id="f-etel" class="in" type="tel" inputmode="tel" placeholder="0414-0000000" value="${esc(c?.phone || "")}">
+    <p class="note">Con el WhatsApp guardado, «Cobrar por WhatsApp» abre directo el chat de esta persona.</p>
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar</button>`);
+  document.getElementById("f-ok").onclick = async () => {
+    const n = val("f-ename").trim(); if (!n) return (document.getElementById("f-err").textContent = "Escribe el nombre.");
+    try { await S.fb.F.setDoc(S.fb.F.doc(S.fb.db, "users", S.user.uid, "customers", id), { name: n, phone: val("f-etel").trim() }, { merge: true }); toast("Guardado ✅"); sheetClienteVer(id); }
+    catch (e) { document.getElementById("f-err").textContent = e.code || e.message; }
+  };
+}
+
+function sheetDatosPago(back) {
+  const c = S.cobro || cleanCobro({});
+  const inp = (id, label, v, ph = "", tel = false) => `<label class="f" for="${id}">${label}</label><input id="${id}" class="in" ${tel ? 'type="tel" inputmode="tel"' : ""} placeholder="${ph}" value="${esc(v)}">`;
+  openSheet("💳 Mis datos de pago", `<p class="note">Se guardan una sola vez y se mandan por WhatsApp cuando cobras un fiado. Llena solo lo que uses.</p>
+    <h3 style="margin:12px 0 4px">📲 Pago Móvil</h3>${inp("dp-pmb", "Banco", c.pm.banco, "Ej: Banco de Venezuela (0102)")}${inp("dp-pmt", "Teléfono", c.pm.tel, "0414-0000000", true)}${inp("dp-pmc", "Cédula", c.pm.ci, "V-12345678")}
+    <h3 style="margin:14px 0 4px">🏦 Transferencia</h3>${inp("dp-trb", "Banco", c.tr.banco, "Ej: Bancaribe")}${inp("dp-trn", "Número de cuenta", c.tr.cuenta, "0114…", true)}${inp("dp-trt", "Titular", c.tr.titular, "Nombre del titular")}${inp("dp-trc", "Cédula", c.tr.ci, "V-12345678")}
+    <label class="f" for="dp-nota">Nota (opcional)</label><input id="dp-nota" class="in" placeholder="Ej: También acepto efectivo $" value="${esc(c.nota)}">
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar</button>`);
+  document.getElementById("f-ok").onclick = async () => {
+    const cobro = cleanCobro({ pm: { banco: val("dp-pmb"), tel: val("dp-pmt"), ci: val("dp-pmc") }, tr: { banco: val("dp-trb"), cuenta: val("dp-trn"), titular: val("dp-trt"), ci: val("dp-trc") }, nota: val("dp-nota") });
+    try { await S.fb.F.setDoc(settingsRef(), { cobro, updatedAt: S.fb.F.serverTimestamp() }, { merge: true }); S.cobro = cobro; toast("Datos de pago guardados ✅"); if (back) back(); else closeSheet(); }
+    catch (e) { document.getElementById("f-err").textContent = e.code || e.message; }
+  };
+}
+
+function sheetCobrarWa(id) {
+  const d = computeNow().debts[id]; if (!d) return;
+  const c = S.data.customers.find((x) => x.id === id) || {};
+  const co = S.cobro || cleanCobro({}), pmOk = hasPm(co), trOk = hasTr(co);
+  const chk = (id2, label, on, dis) => `<label style="display:flex;gap:8px;align-items:center;margin:6px 0;${dis ? "opacity:.5" : ""}"><input type="checkbox" id="${id2}" ${on && !dis ? "checked" : ""} ${dis ? "disabled" : ""}> ${label}</label>`;
+  openSheet(`💬 Cobrar a ${esc(d.name)}`, `<p class="note">Debe <b>${usd(Math.max(0, d.balance))}</b>${S.tasa > 0 ? " · " + bs(d.balance * S.tasa) : ""}</p>
+    ${chk("w-deuda", "Incluir lo que debe", true, false)}
+    ${chk("w-pm", "Mis datos de Pago Móvil" + (pmOk ? "" : " (no guardados)"), true, !pmOk)}
+    ${chk("w-tr", "Mis datos de transferencia" + (trOk ? "" : " (no guardados)"), false, !trOk)}
+    <button class="btn small sec" id="w-datos">💳 ${pmOk || trOk ? "Cambiar" : "Agregar"} mis datos de pago</button>
+    <label class="f" for="w-msg">Mensaje (lo puedes cambiar)</label><textarea id="w-msg" class="in" rows="8"></textarea>
+    ${c.phone ? `<p class="note">Se abre el chat de ${esc(c.phone)}.</p>` : `<p class="note">Esta persona no tiene WhatsApp guardado: WhatsApp te dejará elegir el contacto. <a href="#" id="w-addtel">Agregar su WhatsApp</a></p>`}
+    <div class="err" id="f-err"></div><button class="btn" id="w-send">💬 Mandar por WhatsApp</button>`);
+  const msgEl = document.getElementById("w-msg");
+  const build = () => { msgEl.value = cobroWaMessage({ name: d.name, balance: d.balance, tasa: S.tasa, tasaLabel: S.rateSource === "manual" ? "la tasa" : RATE_SOURCES[S.rateSource].short, deuda: document.getElementById("w-deuda").checked, pm: document.getElementById("w-pm").checked, tr: document.getElementById("w-tr").checked, cobro: co }); };
+  ["w-deuda", "w-pm", "w-tr"].forEach((k) => document.getElementById(k).onchange = build); build();
+  document.getElementById("w-datos").onclick = () => { if (readOnly()) return sheetPago(); sheetDatosPago(() => sheetCobrarWa(id)); };
+  const at = document.getElementById("w-addtel"); if (at) at.onclick = (e) => { e.preventDefault(); if (readOnly()) return sheetPago(); sheetClienteEdit(id); };
+  document.getElementById("w-send").onclick = () => {
+    const text = msgEl.value.trim(); if (!text) return (document.getElementById("f-err").textContent = "Escribe el mensaje.");
+    const url = P.waLink(c.phone, text) || "https://wa.me/?text=" + encodeURIComponent(text);
+    window.open(url, "_blank", "noopener");
+  };
 }
 
 // ---------- eventos ----------
@@ -1144,6 +1224,7 @@ function bindCommon() {
       else if (a === "abono") sheetAbono();
       else if (a === "gasto") sheetGasto();
       else if (a === "cliente") sheetCliente();
+      else if (a === "datos-pago") sheetDatosPago();
       else if (a === "cliente-ver") sheetClienteVer(el.dataset.id);
       else if (a === "pago") sheetPago();
       else if (a === "export-json") exportJson();
