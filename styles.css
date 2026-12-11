@@ -381,3 +381,7 @@ a.btn.share-wa { display: block; text-align: center; text-decoration: none; box-
 .share-top { white-space: nowrap; }
 @media (max-width: 400px) { .share-lbl { display: none; } }
 .price-gen{font-size:12px;opacity:.75;margin-left:4px}
+/* 📅 fecha prometida */
+.chips2 { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.chip2 { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-size: 13px; font-weight: 600; }
+.chip2.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
