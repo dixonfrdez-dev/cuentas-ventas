@@ -541,7 +541,7 @@ export function usageCardHtml(st, { appLabel, otherLabel = null, esc = (s) => St
     <div class="list" style="margin-top:10px">${S2.rows.map((r) => `<div class="row uso-user" style="display:block"><div class="t">${esc(r.name || r.email || "(sin nombre)")}</div>
       <div class="s">Última vez: ${r.last ? esc(when(r.last)) : "sin datos todavía"} · Días activo: ${r.act7}/7 · ${r.act30}/30 · Aperturas (7 días): ${n(r.opens7)}</div>
       <div class="s">Movimientos anotados esta semana: ${n(r.moves)} · Hoy: ${n(r.rHoy)} lecturas / ${n(r.wHoy)} escrituras · 7 días: ${n(r.r7)} / ${n(r.w7)}</div></div>`).join("") || `<div class="empty">Sin usuarios.</div>`}</div>
-    <div class="gap"></div><button class="btn sec" data-act="uso-load">🔄 Actualizar</button>${note}</div>`;
+    <div class="gap"></div><div style="display:flex;gap:8px"><button class="btn sec" style="flex:1" data-act="uso-load">🔄 Actualizar</button><button class="btn sec" style="flex:1" data-act="uso-close">✖️ Cerrar</button></div>${note}</div>`;
 }
 let USAGE = null;
 let usoState = null;
@@ -1609,6 +1609,7 @@ function bindCommon() {
         }
         catch (e) { toast("No se pudo borrar: " + (e.code || "")); }
       } else if (a === "uso-load") loadUsoAdmin();
+      else if (a === "uso-close") { usoState = null; scheduleRender(); }
       else if (a === "st") {
         const st = el.dataset.st;
         if (st === "bloqueado" && !confirm("¿Bloquear a esta persona? No podrá usar la app hasta que la vuelvas a aprobar.")) return;
