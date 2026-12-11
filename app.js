@@ -144,15 +144,18 @@ export function totals(data, calc, period) {
   }
   for (const c of data.purchases) if (inPeriod(c.at, period)) gastado += c.qty * c.unitCost;
   for (const p of data.payments) if (inPeriod(p.at, period)) cobrado += p.amount;
+  let gastos = 0;
+  for (const g of data.expenses || []) if (inPeriod(g.at, period)) gastos += Number(g.amount) || 0;
   const porCobrar = Object.values(calc.debts).reduce((a, d) => a + Math.max(0, d.balance), 0);
   const inventario = Object.values(calc.prod).reduce((a, p) => a + Math.max(0, p.cost), 0);
-  return { vendido, contado, fiado, costo, ganancia: vendido - costo, gastado, cobrado, porCobrar, inventario };
+  const ganancia = vendido - costo;
+  return { vendido, contado, fiado, costo, ganancia, gastado, cobrado, porCobrar, inventario, gastos, queda: ganancia - gastos };
 }
 
 // ---------- estado ----------
 const S = {
   fb: null, user: null, profile: null, isAdmin: false,
-  data: { products: [], purchases: [], sales: [], customers: [], payments: [] },
+  data: { products: [], purchases: [], sales: [], customers: [], payments: [], expenses: [] },
   tasa: 0, rateSource: "manual", rateDate: null, manualTasa: 0, rateErr: false, rateLoading: false, period: "hoy", tab: "inicio", unsub: [], adminUsers: [], adminUnsub: null,
   deferredPrompt: null,
   cutoff: 0, base: null, old: null, oldLoading: false,
@@ -383,7 +386,7 @@ function stopListeners() {
 async function onUser(user) {
   stopListeners();
   S.user = user; S.profile = null; S.isAdmin = false;
-  S.data = { products: [], purchases: [], sales: [], customers: [], payments: [] };
+  S.data = { products: [], purchases: [], sales: [], customers: [], payments: [], expenses: [] };
   if (!user) return renderAuth();
   const { db, F } = S.fb;
   const email = (user.email || "").toLowerCase();
@@ -432,7 +435,7 @@ function startDataIfAllowed() {
   const { db, F } = S.fb;
   const uid = S.user.uid;
   S.cutoff = windowStart(Date.now()); S.base = null; S.old = null;
-  for (const col of ["products", "purchases", "sales", "customers", "payments"]) {
+  for (const col of ["products", "purchases", "sales", "customers", "payments", "expenses"]) {
     const ref = GROW.includes(col) ? F.query(F.collection(db, "users", uid, col), F.where("at", ">=", S.cutoff)) : F.collection(db, "users", uid, col);
     dataUnsub.push(F.onSnapshot(ref, (qs) => {
       S.data[col] = qs.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -566,13 +569,13 @@ async function exportJson() {
   try { await loadOld(); } catch { return; }
   const D0 = D();
   const strip = (arr) => (arr || []).map((o) => { const c = { ...o }; for (const k of Object.keys(c)) { const v = c[k]; if (v && typeof v.toMillis === "function") c[k] = v.toMillis(); } return c; });
-  const data = { app: "cuentas-de-ventas", version: 1, exportedAt: Date.now(), tasa: S.tasa, products: strip(D0.products), purchases: strip(D0.purchases), sales: strip(D0.sales), customers: strip(D0.customers), payments: strip(D0.payments) };
+  const data = { app: "cuentas-de-ventas", version: 1, exportedAt: Date.now(), tasa: S.tasa, products: strip(D0.products), purchases: strip(D0.purchases), sales: strip(D0.sales), customers: strip(D0.customers), payments: strip(D0.payments), expenses: strip(D0.expenses) };
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }));
   a.download = `cuentas-de-ventas-${dayKey(Date.now())}.json`;
   document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
 }
-const WRITE_ACTS = new Set(["compra", "venta", "abono", "cliente", "borrar", "tasa"]);
+const WRITE_ACTS = new Set(["compra", "venta", "abono", "cliente", "borrar", "tasa", "gasto"]);
 function planPill(x) {
   if ((x.email || "").toLowerCase() === OWNER_EMAIL) return `<span class="tag g">Dueño · gratis</span>`;
   if ((x.status || "pendiente") !== "aprobado") return "";
@@ -733,6 +736,7 @@ function viewInicio(calc) {
     <div class="stat"><div class="k">Te deben (total)</div><div class="v red">${usd(t.porCobrar)}</div><div class="v2">${bsOnly(t.porCobrar)}</div></div>
     <div class="stat"><div class="k">Mercancía en inventario</div><div class="v">${usd(t.inventario)}</div><div class="v2">${bsOnly(t.inventario)}</div></div>
   </div>
+  ${gananciaCard(t, per[S.period])}
   <div class="card"><h3>Últimos movimientos</h3>${historyList(calc, 6)}</div>
   <div class="card"><h3>📤 Compartir la app</h3><p class="note">Pásale el enlace o el QR a quien venda fiado. Tú la apruebas desde el panel 👑.</p><button class="btn" data-share>📤 Compartir la app</button></div>
   ${installBtn()}`;
@@ -766,6 +770,7 @@ function opsSorted() {
     ...d.purchases.map((x) => ({ k: "compra", x })),
     ...d.sales.map((x) => ({ k: x.type === "fiado" ? "fiado" : "venta", x })),
     ...d.payments.map((x) => ({ k: "abono", x })),
+    ...(d.expenses || []).map((x) => ({ k: "gasto", x })),
   ].sort((a, b) => (b.x.at || 0) - (a.x.at || 0));
 }
 function opRow(o, calc, withDel) {
@@ -775,6 +780,10 @@ function opRow(o, calc, withDel) {
     const tot = x.qty * x.unitCost;
     return `<div class="row buy"><div class="l"><div class="t"><span class="tag p">COMPRA</span>${esc(x.productName)}</div><div class="s">${qtyFmt(x.qty)} × ${usd(x.unitCost)} · ${whenFmt(x.at)} ${del}</div></div>
       <div class="r"><div class="a">−${usd(tot)}</div><div class="s">${bsRec(tot, x)}</div></div></div>`;
+  }
+  if (o.k === "gasto") {
+    return `<div class="row buy"><div class="l"><div class="t"><span class="tag r">GASTO</span>${esc(x.note || "De la ganancia")}</div><div class="s">${whenFmt(x.at)} ${del}</div></div>
+      <div class="r"><div class="a red">−${usd(x.amount)}</div><div class="s">${bsRec(x.amount, x)}</div></div></div>`;
   }
   if (o.k === "abono") {
     return `<div class="row pay"><div class="l"><div class="t"><span class="tag v">ABONO</span>${esc(x.customerName)}</div><div class="s">${x.full ? "Pagó todo · " : ""}${whenFmt(x.at)} ${del}</div></div>
@@ -1053,6 +1062,44 @@ function sheetAbono(custId) {
   };
 }
 
+function gananciaCard(t, perLabel) {
+  const q = t.queda;
+  return `<div class="card"><h3>💸 Ganancia que te queda · ${perLabel}</h3>
+    <div class="list">
+      <div class="row"><div class="l"><div class="t">Ganancia</div></div><div class="r"><div class="a ${t.ganancia >= 0 ? "green" : "red"}">${t.ganancia >= 0 ? "+" : "−"}${usd(Math.abs(t.ganancia))}</div></div></div>
+      <div class="row"><div class="l"><div class="t">Gastado de la ganancia</div></div><div class="r"><div class="a red">−${usd(t.gastos)}</div></div></div>
+      <div class="row"><div class="l"><div class="t"><b>Te queda de ganancia</b></div></div><div class="r"><div class="a ${q >= 0 ? "green" : "red"}"><b>${q >= 0 ? "" : "−"}${usd(Math.abs(q))}</b></div><div class="s">${bsOnly(q)}</div></div></div>
+    </div>
+    ${q < -0.004 ? `<p class="note red">Ojo: gastaste más de lo que ganaste. Estás tocando la plata de la mercancía.</p>` : ""}
+    ${t.porCobrar > 0.004 ? `<p class="note">Todavía te deben ${usd(t.porCobrar)} de fiado. Parte de tu ganancia está ahí, así que no la gastes antes de cobrarla.</p>` : ""}
+    <button class="btn sec" data-act="gasto">💸 Gasté de la ganancia</button></div>`;
+}
+
+function sheetGasto() {
+  const t = totals(D(), computeNow(), "todo");
+  openSheet("💸 Gasté de la ganancia", `<p class="note">Anota la plata que sacaste de la ganancia para ti o la casa. Se resta de lo que te queda.</p>
+    ${numField("f-gusd", "Monto en $", "Ej: 5")}
+    ${numField("f-gbs", "…o monto en Bs", "Ej: 2.000")}
+    <label class="f" for="f-gnote">¿En qué? (opcional)</label><input id="f-gnote" class="in" placeholder="Ej: comida, pasaje">
+    <div class="preview" id="f-prev"></div>
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar gasto</button>`);
+  const amt = () => { const u = parseNum(val("f-gusd")); if (u > 0) return u; const b = parseNum(val("f-gbs"), { thousandsDot: true }); return b > 0 && S.tasa > 0 ? b / S.tasa : NaN; };
+  const prev = () => {
+    const a = amt(); const rest = t.queda - (a > 0 ? a : 0);
+    document.getElementById("f-prev").innerHTML = `Te queda de ganancia (todo): <b>${usd(t.queda)}</b>${a > 0 ? `<br>Gastas: <b>${usd(a)}</b> · ${bsOnly(a)}<br>Te quedará: <b class="${rest >= 0 ? "green" : "red"}">${rest >= 0 ? "" : "−"}${usd(Math.abs(rest))}</b>` : ""}${!(parseNum(val("f-gusd")) > 0) && parseNum(val("f-gbs"), { thousandsDot: true }) > 0 && !(S.tasa > 0) ? `<br><span class="red">Pon la tasa para usar Bs.</span>` : ""}`;
+  };
+  document.getElementById("ov").addEventListener("input", prev); prev();
+  document.getElementById("f-ok").onclick = async () => {
+    const err = document.getElementById("f-err"); err.textContent = "";
+    const a = amt(); if (!(a > 0)) return (err.textContent = "Escribe cuánto gastaste.");
+    const btn = document.getElementById("f-ok"); btn.disabled = true;
+    try {
+      await S.fb.F.addDoc(userCol("expenses"), { amount: r2(a), note: val("f-gnote").trim().slice(0, 80), tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() });
+      closeSheet(); toast(`Gasto guardado: ${usd(a)}`);
+    } catch (e) { btn.disabled = false; err.textContent = e.message || String(e); }
+  };
+}
+
 function sheetCliente() {
   openSheet("+ Persona", `<label class="f" for="f-cnew">Nombre</label><input id="f-cnew" class="in" placeholder="Ej: Sra. Carmen">
     <label class="f" for="f-tel">Teléfono (opcional)</label><input id="f-tel" class="in" inputmode="tel" placeholder="0414-0000000">
@@ -1095,6 +1142,7 @@ function bindCommon() {
       else if (a === "compra") sheetCompra();
       else if (a === "venta") sheetVenta(el.dataset.type);
       else if (a === "abono") sheetAbono();
+      else if (a === "gasto") sheetGasto();
       else if (a === "cliente") sheetCliente();
       else if (a === "cliente-ver") sheetClienteVer(el.dataset.id);
       else if (a === "pago") sheetPago();
@@ -1102,7 +1150,7 @@ function bindCommon() {
       else if (a === "plan") changePlan(el.dataset.id, Number(el.dataset.m));
       else if (a === "precio") sheetPrecio(el.dataset.id);
       else if (a === "borrar") {
-        const col = { compra: "purchases", venta: "sales", fiado: "sales", abono: "payments" }[el.dataset.k];
+        const col = { compra: "purchases", venta: "sales", fiado: "sales", abono: "payments", gasto: "expenses" }[el.dataset.k];
         if (!confirm("¿Borrar este movimiento? Las cuentas se recalculan.")) return;
         const x = (D()[col] || []).find((o) => o.id === el.dataset.id);
         try {

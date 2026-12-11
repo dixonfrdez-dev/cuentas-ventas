@@ -1,5 +1,5 @@
 // Service worker: guarda la "cáscara" de la app para que abra rápido y sin internet.
-const CACHE = "cuentas-ventas-v9";
+const CACHE = "cuentas-ventas-v10";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./app.js", "./firebase-config.js", "./plan.js", "./share.js", "./qr.js", "./manifest.json",
   "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png",
