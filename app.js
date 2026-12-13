@@ -80,9 +80,8 @@ function weekStartKey(ms) {
   dt.setUTCDate(dt.getUTCDate() - wd);
   return dt.toISOString().slice(0, 10);
 }
-function inPeriod(ms, period) {
+function inPeriod(ms, period, now = Date.now()) {
   if (period === "todo") return true;
-  const now = Date.now();
   const k = dayKey(ms);
   if (period === "hoy") return k === dayKey(now);
   if (period === "semana") return k >= weekStartKey(now) && k <= dayKey(now);
@@ -236,11 +235,53 @@ export function totals(data, calc, period) {
   return { vendido, contado, fiado, costo, ganancia, gastado, cobrado, porCobrar, inventario, gastos, queda: ganancia - gastos };
 }
 
+/** 🏆 Ganancia por producto en un período: lo vendido y lo ya cobrado.
+ *  Contado = cobrado completo. Fiado: los abonos de cada cliente se aplican a sus
+ *  ventas fiadas más viejas primero (todas, sin importar el período) y se reporta
+ *  la parte cobrada de las ventas que caen en el período. La ganancia cobrada de
+ *  una venta es su ganancia × (cobrado de esa venta / total de esa venta). */
+export function gananciaPorProducto(data, calc, period = "todo", now = Date.now()) {
+  const sales = data.sales || [], payments = data.payments || [];
+  const pagadoPorCliente = {};
+  for (const p of payments) if (p.customerId) pagadoPorCliente[p.customerId] = (pagadoPorCliente[p.customerId] || 0) + (Number(p.amount) || 0);
+  const cobradoVenta = {};
+  const fiadasPorCliente = {};
+  for (const s of sales) {
+    if (s.type !== "fiado") { cobradoVenta[s.id] = (calc.saleInfo[s.id]?.total) ?? s.qty * s.unitPrice; continue; }
+    if (!s.customerId) { cobradoVenta[s.id] = 0; continue; }
+    (fiadasPorCliente[s.customerId] ||= []).push(s);
+  }
+  for (const [cid, list] of Object.entries(fiadasPorCliente)) {
+    let resto = pagadoPorCliente[cid] || 0;
+    for (const s of [...list].sort((a, b) => (a.at || 0) - (b.at || 0) || String(a.id).localeCompare(String(b.id)))) {
+      const total = (calc.saleInfo[s.id]?.total) ?? s.qty * s.unitPrice;
+      cobradoVenta[s.id] = Math.max(0, Math.min(total, resto));
+      resto -= cobradoVenta[s.id];
+    }
+  }
+  const porProd = {};
+  for (const s of sales) {
+    if (!inPeriod(s.at, period, now)) continue;
+    const i = calc.saleInfo[s.id] || { total: s.qty * s.unitPrice, cost: 0, profit: s.qty * s.unitPrice };
+    const r = porProd[s.productId] ||= { id: s.productId, name: calc.prod[s.productId]?.name || s.productName || "Producto",
+      unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0 };
+    const cobrado = cobradoVenta[s.id] || 0;
+    r.unidades += Number(s.qty) || 0;
+    r.vendido += i.total; r.costo += i.cost; r.ganancia += i.profit; r.cobrado += cobrado;
+    r.gananciaCobrada += i.total > 0 ? i.profit * (cobrado / i.total) : 0;
+  }
+  const finish = (r) => ({ ...r, porCobrar: r.vendido - r.cobrado, margen: r.vendido > 0 ? (r.ganancia / r.vendido) * 100 : null });
+  const rows = Object.values(porProd).map(finish).sort((a, b) => b.ganancia - a.ganancia || b.vendido - a.vendido);
+  const t = { unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0 };
+  for (const r of rows) for (const k of Object.keys(t)) t[k] += r[k];
+  return { rows, totals: finish(t) };
+}
+
 // ---------- estado ----------
 const S = {
   fb: null, user: null, profile: null, isAdmin: false,
   data: { products: [], purchases: [], sales: [], customers: [], payments: [], expenses: [] },
-  cobro: cleanCobro({}), tasa: 0, rateSource: "manual", rateDate: null, manualTasa: 0, rateErr: false, rateLoading: false, period: "hoy", tab: "inicio", unsub: [], adminUsers: [], adminUnsub: null,
+  cobro: cleanCobro({}), tasa: 0, rateSource: "manual", rateDate: null, manualTasa: 0, rateErr: false, rateLoading: false, period: "hoy", gpPeriod: "mes", tab: "inicio", unsub: [], adminUsers: [], adminUnsub: null,
   deferredPrompt: null,
   cutoff: 0, base: null, old: null, oldLoading: false,
 };
@@ -988,6 +1029,32 @@ function cobrosCard(calc) {
     ${L.luego.length ? `<p class="note">Más adelante: ${L.luego.length} persona${L.luego.length === 1 ? "" : "s"}.</p>` : ""}</div>`;
 }
 
+function gananciaProductoCard(calc) {
+  // Lo cobrado se reparte desde lo fiado más viejo: si hubo fiado antes de la ventana
+  // en vivo (o el período llega hasta allá), hace falta el historial completo.
+  const fiadoViejo = !S.old && S.base?.debts && Object.values(S.base.debts).some((d) => (Number(d.f) || 0) > 0.004);
+  const need = !S.old && (periodStart(S.gpPeriod) < S.cutoff || fiadoViejo);
+  if (need) loadOld().catch(() => {});
+  const { rows, totals: t } = gananciaPorProducto(D(), calc, S.gpPeriod);
+  const per = { hoy: "Hoy", semana: "Esta semana", mes: "Este mes", todo: "Todo" };
+  const signed = (n) => `${n >= 0 ? "+" : "−"}${usd(Math.abs(n))}`;
+  const margen = (m) => (m == null ? "" : ` · margen ${fmt(m, 1)} %`);
+  const row = (r) => `<div class="row"><div class="l"><div class="t">${esc(r.name)}</div>
+      <div class="s">${qtyFmt(r.unidades)} vendidas · vendido ${usd(r.vendido)}${margen(r.margen)}</div>
+      <div class="s">ganancia cobrada ${usd(r.gananciaCobrada)} · por cobrar ${usd(r.porCobrar)}</div></div>
+      <div class="r"><div class="a ${r.ganancia >= 0 ? "green" : "red"}">${signed(r.ganancia)}</div><div class="s">${S.tasa > 0 ? bs(r.ganancia * S.tasa) : ""}</div></div></div>`;
+  return `<div class="card" id="gp-card"><h2>🏆 Ganancia por producto</h2>
+    <div class="chips2">${Object.entries(per).map(([k, l]) => `<button class="chip2 ${S.gpPeriod === k ? "on" : ""}" data-act="gp-period" data-p="${k}">${l}</button>`).join("")}</div>
+    ${need ? `<p class="note">${S.oldLoading ? "⏳ Cargando días anteriores…" : "Sin internet: puede faltar lo fiado de antes."}</p>` : ""}
+    ${rows.length ? `<div class="list">${rows.map(row).join("")}
+      <div class="row" style="border-top:2px solid var(--border)"><div class="l"><div class="t"><b>Total</b></div>
+        <div class="s">${qtyFmt(t.unidades)} vendidas · vendido ${usd(t.vendido)}${margen(t.margen)}</div>
+        <div class="s">ganancia cobrada ${usd(t.gananciaCobrada)} · por cobrar ${usd(t.porCobrar)}</div></div>
+        <div class="r"><div class="a ${t.ganancia >= 0 ? "green" : "red"}"><b>${signed(t.ganancia)}</b></div><div class="s">${S.tasa > 0 ? bs(t.ganancia * S.tasa) : ""}</div></div></div></div>`
+      : `<div class="empty">Sin ventas en este período.</div>`}
+    <p class="note">La ganancia vendida es lo que ganaste al vender; la cobrada es la parte que ya te pagaron. Lo fiado cuenta como cobrado cuando te abonan, empezando por lo más viejo.</p></div>`;
+}
+
 function viewInventario(calc) {
   const items = Object.values(calc.prod).sort((a, b) => a.name.localeCompare(b.name));
   return `<div class="card"><h2>🥐 Inventario</h2>
@@ -995,7 +1062,7 @@ function viewInventario(calc) {
       <div class="s">Compraste ${qtyFmt(p.bought)} · vendiste ${qtyFmt(p.sold)} · costo prom. ${usd(p.qty > 0 ? p.cost / p.qty : 0)}</div></div>
       <div class="r"><div class="a">${qtyFmt(p.qty)} quedan</div><div class="s">${money(Math.max(0, p.cost))}</div></div></div>`).join("")}</div>`
       : `<div class="empty">Todavía no hay productos. Toca <b>Comprar</b> en Inicio para anotar tu primera compra.</div>`}
-  </div><button class="btn" data-act="compra">🛒 Anotar compra</button>`;
+  </div>${gananciaProductoCard(calc)}<button class="btn" data-act="compra">🛒 Anotar compra</button>`;
 }
 
 function viewFiados(calc) {
@@ -1709,6 +1776,7 @@ function bindCommon() {
       else if (a === "install") doInstall();
       else if (a === "tab") { S.tab = el.dataset.tab; render(); window.scrollTo(0, 0); }
       else if (a === "period") { S.period = el.dataset.p; render(); }
+      else if (a === "gp-period") { S.gpPeriod = el.dataset.p; render(); }
       else if (a === "hist-full") { loadOld().catch(() => {}); }
       else if (a === "tasa") sheetTasa();
       else if (a === "rate-refresh") refreshRate({ manualClick: true });
