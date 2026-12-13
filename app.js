@@ -20,6 +20,32 @@ const usd = (n) => "$" + fmt(n);
 const bs = (n) => "Bs " + fmt(n);
 const qtyFmt = (n) => (Number(n) || 0).toLocaleString("es-VE", { maximumFractionDigits: 3 });
 
+/** 📦 Compré por bulto/gavera: costo por unidad y precio con % de ganancia (sobre el costo).
+ *  Ej: gavera de 24 en Bs 1.000 → costo Bs 41,67; con 20 % se vende en Bs 50 y se ganan Bs 200.
+ *  precioVenta directo manda sobre pct. Bs redondea a entero; $ a 2 decimales. */
+export function bultoCalc({ moneda = "bs", total, bultos, porBulto, pct = null, precioVenta = null, tasa = 0 } = {}) {
+  total = Number(total); bultos = Number(bultos); porBulto = Number(porBulto); tasa = Number(tasa) || 0;
+  if (!(total > 0 && bultos > 0 && porBulto > 0)) return null;
+  const totalUnidades = bultos * porBulto;
+  const costoUnidad = total / totalUnidades;
+  let precioRaw;
+  if (Number(precioVenta) > 0) precioRaw = Number(precioVenta);
+  else if (pct != null && Number.isFinite(Number(pct)) && Number(pct) > -100) precioRaw = costoUnidad * (1 + Number(pct) / 100);
+  else return null;
+  const precioUnidad = moneda === "bs" ? Math.round(precioRaw) : Math.round(precioRaw * 100) / 100;
+  const gananciaUnidad = precioUnidad - costoUnidad;
+  const gananciaTotal = gananciaUnidad * totalUnidades;
+  const totalVenta = precioUnidad * totalUnidades;
+  const enUsd = (n) => (moneda === "usd" ? n : tasa > 0 ? n / tasa : null);
+  const enBs = (n) => (moneda === "bs" ? n : tasa > 0 ? n * tasa : null);
+  return { moneda, total, bultos, porBulto, totalUnidades, costoUnidad, precioUnidad, gananciaUnidad, gananciaTotal, totalVenta,
+    pctEfectivo: costoUnidad > 0 ? (precioUnidad / costoUnidad - 1) * 100 : 0,
+    costoUnidadUsd: enUsd(costoUnidad), costoUnidadBs: enBs(costoUnidad),
+    precioUnidadUsd: enUsd(precioUnidad), precioUnidadBs: enBs(precioUnidad),
+    gananciaTotalUsd: enUsd(gananciaTotal), gananciaTotalBs: enBs(gananciaTotal),
+    totalVentaUsd: enUsd(totalVenta), totalVentaBs: enBs(totalVenta) };
+}
+
 /** Lee números escritos con coma o punto. thousandsDot: en Bs "1.060,3" o "1.060" = mil sesenta */
 export function parseNum(raw, { thousandsDot = false } = {}) {
   let s = String(raw ?? "").trim().replace(/\s|\$|bs/gi, "");
@@ -999,7 +1025,8 @@ function opRow(o, calc, withDel) {
   const del = withDel ? `<button class="del" data-act="borrar" data-k="${o.k}" data-id="${esc(x.id)}">borrar</button>` : "";
   if (o.k === "compra") {
     const tot = x.qty * x.unitCost;
-    return `<div class="row buy"><div class="l"><div class="t"><span class="tag p">COMPRA</span>${esc(x.productName)}</div><div class="s">${qtyFmt(x.qty)} × ${usd(x.unitCost)} · ${whenFmt(x.at)} ${del}</div></div>
+    const bu = x.bulto ? `📦 ${qtyFmt(x.bulto.bultos)} ${x.bulto.bultos === 1 ? "bulto/gavera" : "bultos/gaveras"} × ${qtyFmt(x.bulto.porBulto)} · ` : "";
+    return `<div class="row buy"><div class="l"><div class="t"><span class="tag p">COMPRA</span>${esc(x.productName)}</div><div class="s">${bu}${qtyFmt(x.qty)} × ${usd(x.unitCost)}${x.precioVenta > 0 ? ` · vender a ${usd(x.precioVenta)}` : ""} · ${whenFmt(x.at)} ${del}</div></div>
       <div class="r"><div class="a">−${usd(tot)}</div><div class="s">${bsRec(tot, x)}</div></div></div>`;
   }
   if (o.k === "gasto") {
@@ -1090,6 +1117,59 @@ const val = (id) => document.getElementById(id)?.value ?? "";
 const userCol = (col) => S.fb.F.collection(S.fb.db, "users", S.user.uid, col);
 const custRef = (id) => S.fb.F.doc(S.fb.db, "users", S.user.uid, "customers", id);
 
+// ----- 📦 calculadora por bulto/gavera + % de ganancia -----
+const PCT_CHIPS = [10, 20, 25, 30, 50];
+const pctGuardado = () => { try { const n = Number(localStorage.getItem("cv-pct-ganancia")); return n > 0 ? n : 20; } catch { return 20; } };
+const guardarPct = (n) => { try { if (Number(n) > 0) localStorage.setItem("cv-pct-ganancia", String(Number(n))); } catch {} };
+function bultoHtml(p) {
+  const pct = pctGuardado();
+  return `<div id="${p}-box">
+    <div class="seg"><button type="button" class="p on" data-bmon="bs">Bolívares (Bs)</button><button type="button" class="p" data-bmon="usd">$ Dólares</button></div>
+    <div class="two"><div>${numField(p + "-total", "¿Cuánto pagaste en total?", "Ej: 1.000")}</div><div>${numField(p + "-bultos", "¿Cuántos bultos/gaveras?", "Ej: 1", "1")}</div></div>
+    ${numField(p + "-por", "¿Cuántas unidades trae cada uno?", "Ej: 24 frescos")}
+    <label class="f">¿Cuánto % quieres ganarle? <span style="font-weight:400">(sobre lo que te costó)</span></label>
+    <div class="chips2">${PCT_CHIPS.map((n) => `<button type="button" class="chip2 ${n === pct ? "on" : ""}" data-bpct="${n}">${n} %</button>`).join("")}</div>
+    <div class="two"><div>${numField(p + "-pct", "Otro %", "Ej: 20", String(pct).replace(".", ","))}</div><div>${numField(p + "-precio", "…o precio de venta c/u", "Ej: 50")}</div></div>
+    <p class="note">Ej: una gavera de 24 frescos en Bs 1.000 → cada fresco te sale en Bs 41,67. Con 20 % lo vendes en Bs 50 y ganas Bs 200 en la gavera.</p>
+    <div class="preview" id="${p}-prev"></div>
+  </div>`;
+}
+function wireBulto(p) {
+  let moneda = "bs";
+  const box = document.getElementById(p + "-box");
+  const read = () => {
+    const td = moneda === "bs";
+    const pct = parseNum(val(p + "-pct")), precio = parseNum(val(p + "-precio"), { thousandsDot: td });
+    return { moneda, total: parseNum(val(p + "-total"), { thousandsDot: td }), bultos: parseNum(val(p + "-bultos")),
+      porBulto: parseNum(val(p + "-por")), pct: Number.isFinite(pct) && pct > -100 ? pct : null,
+      precioVenta: precio > 0 ? precio : null, tasa: S.tasa };
+  };
+  const get = () => { const input = read(), r = bultoCalc(input); return r ? { ...r, input } : null; };
+  const money = (n, m) => (m === "bs" ? bs(n) : usd(n));
+  const prev = () => {
+    const el = document.getElementById(p + "-prev"); if (!el) return;
+    const r = get();
+    if (!r) { el.innerHTML = "Escribe cuánto pagaste en total, cuántos bultos/gaveras son, cuántas unidades trae cada uno y el % (o el precio de venta)."; return; }
+    const m = r.moneda;
+    const otraC = m === "bs" ? (r.costoUnidadUsd != null ? ` (≈ ${usd(r.costoUnidadUsd)})` : "") : (r.costoUnidadBs != null ? ` (≈ ${bs(r.costoUnidadBs)})` : "");
+    const otraP = m === "bs" ? (r.precioUnidadUsd != null ? ` (≈ ${usd(r.precioUnidadUsd)})` : "") : (r.precioUnidadBs != null ? ` (≈ ${bs(r.precioUnidadBs)})` : "");
+    const pctTxt = r.input.precioVenta ? ` (${fmt(r.pctEfectivo, 1)} % sobre el costo)`
+      : Math.abs(r.pctEfectivo - r.input.pct) > 0.05 ? ` (con el redondeo te queda ${fmt(r.pctEfectivo, 1)} %)` : "";
+    el.innerHTML = `Son <b>${qtyFmt(r.totalUnidades)} unidades</b>. Cada una te sale en <b>${money(r.costoUnidad, m)}</b>${otraC}.<br>
+      Véndela en <b>${money(r.precioUnidad, m)}</b>${otraP} y ganas <b class="${r.gananciaTotal >= 0 ? "green" : "red"}">${money(r.gananciaUnidad, m)} por unidad · ${money(r.gananciaTotal, m)} en total</b>${pctTxt}.<br>
+      Venta total: <b>${money(r.totalVenta, m)}</b>${m === "bs" && !(S.tasa > 0) ? `<br><span class="red">⚠️ Pon la tasa del día para poder guardarlo en $.</span>` : ""}`;
+  };
+  box.querySelectorAll("[data-bmon]").forEach((b) => (b.onclick = () => { moneda = b.dataset.bmon; box.querySelectorAll("[data-bmon]").forEach((x) => x.classList.toggle("on", x === b)); prev(); }));
+  box.querySelectorAll("[data-bpct]").forEach((b) => (b.onclick = () => {
+    document.getElementById(p + "-pct").value = b.dataset.bpct; document.getElementById(p + "-precio").value = "";
+    box.querySelectorAll("[data-bpct]").forEach((x) => x.classList.toggle("on", x === b)); prev();
+  }));
+  document.getElementById(p + "-pct").addEventListener("input", () => { if (val(p + "-pct").trim()) document.getElementById(p + "-precio").value = ""; });
+  document.getElementById(p + "-precio").addEventListener("input", () => { if (val(p + "-precio").trim()) { document.getElementById(p + "-pct").value = ""; box.querySelectorAll("[data-bpct]").forEach((x) => x.classList.remove("on")); } });
+  box.addEventListener("input", prev); prev();
+  return { get, prev, moneda: () => moneda };
+}
+
 function productOptions(selId) {
   const ps = [...S.data.products].sort((a, b) => a.name.localeCompare(b.name));
   return ps.map((p) => `<option value="${esc(p.id)}" ${p.id === selId ? "selected" : ""}>${esc(p.name)}</option>`).join("") + `<option value="__new">+ Producto nuevo…</option>`;
@@ -1160,26 +1240,68 @@ function sheetCompra() {
   const hasP = S.data.products.length > 0;
   openSheet("🛒 Anotar compra", `
     <label class="f" for="f-prod">Producto</label><select id="f-prod" class="in">${hasP ? productOptions() : `<option value="__new">+ Producto nuevo…</option>`}</select>
-    <div id="f-newwrap"><label class="f" for="f-new">Nombre del producto</label><input id="f-new" class="in" placeholder="Ej: Palmeritas"></div>
-    <div class="two"><div>${numField("f-qty", "Cantidad", "Ej: 20")}</div><div>${numField("f-cost", "Costo c/u ($)", "Ej: 1,10")}</div></div>
+    <div id="f-newwrap"><label class="f" for="f-new">Nombre del producto</label><input id="f-new" class="in" placeholder="Ej: Frescos"></div>
+    <label class="f">¿Cómo compraste?</label>
+    <div class="seg"><button type="button" class="p on" data-modo="unidad">Por unidad</button><button type="button" class="p" data-modo="bulto">📦 Por bulto/gavera</button></div>
+    <div id="f-unidad">
+      <div class="two"><div>${numField("f-qty", "Cantidad", "Ej: 20")}</div><div>${numField("f-cost", "Costo c/u ($)", "Ej: 1,10")}</div></div>
+      <div class="two"><div>${numField("f-pct", "¿Cuánto % quieres ganarle? (opcional)", "Ej: 20")}</div><div>${numField("f-price", "Precio de venta c/u ($) (opcional)", "Ej: 1,32")}</div></div>
+    </div>
+    <div id="f-bulto" class="hidden">${bultoHtml("bu")}</div>
     <div class="preview" id="f-prev">Escribe cantidad y costo para ver el total.</div>
     <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar compra</button>`);
   wireProductSelect();
+  const bu = wireBulto("bu");
+  let modo = "unidad";
+  const numIn = (n) => String(Math.round(n * 100) / 100).replace(".", ",");
   const prev = () => {
-    const q = parseNum(val("f-qty")), c = parseNum(val("f-cost"));
-    document.getElementById("f-prev").innerHTML = q > 0 && c >= 0 ? `Gastas: <b>${qtyFmt(q)} × ${usd(c)} = ${usd(q * c)}</b><br>En bolívares: <b>${bsOnly(q * c)}</b>` : "Escribe cantidad y costo para ver el total.";
+    const el = document.getElementById("f-prev");
+    if (modo === "bulto") {
+      const r = bu.get();
+      el.innerHTML = r ? `Guardas <b>${qtyFmt(r.totalUnidades)} unidades</b> a <b>${usd(r.costoUnidadUsd ?? 0)}</b> c/u${r.precioUnidadUsd != null ? ` · precio de venta <b>${usd(r.precioUnidadUsd)}</b> c/u` : ""}.` : "Completa la calculadora de arriba 👆";
+      return;
+    }
+    const q = parseNum(val("f-qty")), c = parseNum(val("f-cost")), pr = parseNum(val("f-price"));
+    el.innerHTML = q > 0 && c >= 0 ? `Gastas: <b>${qtyFmt(q)} × ${usd(c)} = ${usd(q * c)}</b><br>En bolívares: <b>${bsOnly(q * c)}</b>${pr > 0 ? `<br>Si vendes todo a ${usd(pr)}: <b>${usd(q * pr)}</b> · ganancia <b class="${pr >= c ? "green" : "red"}">${usd(q * (pr - c))}</b>` : ""}` : "Escribe cantidad y costo para ver el total.";
   };
+  document.querySelectorAll("[data-modo]").forEach((b) => (b.onclick = () => {
+    modo = b.dataset.modo;
+    document.querySelectorAll("[data-modo]").forEach((x) => x.classList.toggle("on", x === b));
+    document.getElementById("f-unidad").classList.toggle("hidden", modo !== "unidad");
+    document.getElementById("f-bulto").classList.toggle("hidden", modo !== "bulto");
+    prev();
+  }));
+  // % de ganancia (por unidad) llena el precio de venta; después se puede editar a mano
+  const pctFill = () => { const c = parseNum(val("f-cost")), pct = parseNum(val("f-pct")); if (c > 0 && Number.isFinite(pct) && pct > -100 && val("f-pct").trim()) document.getElementById("f-price").value = numIn(c * (1 + pct / 100)); };
+  document.getElementById("f-pct").addEventListener("input", pctFill);
+  document.getElementById("f-cost").addEventListener("input", pctFill);
   document.getElementById("ov").addEventListener("input", prev);
   document.getElementById("f-ok").onclick = async () => {
     const err = document.getElementById("f-err"); err.textContent = "";
-    const q = parseNum(val("f-qty")), c = parseNum(val("f-cost"));
-    if (!(q > 0)) return (err.textContent = "Escribe la cantidad.");
-    if (!(c >= 0) || Number.isNaN(c)) return (err.textContent = "Escribe el costo de cada uno.");
+    let q, c, precioVenta = null, bulto = null;
+    if (modo === "bulto") {
+      const r = bu.get();
+      if (!r) return (err.textContent = "Completa la calculadora: total, bultos, unidades por bulto y el % (o el precio).");
+      if (r.moneda === "bs" && !(S.tasa > 0)) return (err.textContent = "Pon la tasa del día primero: la compra se guarda en $.");
+      q = r.totalUnidades; c = Math.round(r.costoUnidadUsd * 1e6) / 1e6; precioVenta = Math.round(r.precioUnidadUsd * 1e6) / 1e6;
+      bulto = { moneda: r.moneda, total: r.total, bultos: r.bultos, porBulto: r.porBulto, pct: r.input.pct };
+      guardarPct(r.input.pct);
+    } else {
+      q = parseNum(val("f-qty")); c = parseNum(val("f-cost"));
+      if (!(q > 0)) return (err.textContent = "Escribe la cantidad.");
+      if (!(c >= 0) || Number.isNaN(c)) return (err.textContent = "Escribe el costo de cada uno.");
+      const pr = parseNum(val("f-price")); if (pr > 0) precioVenta = pr;
+      guardarPct(parseNum(val("f-pct")));
+    }
     const btn = document.getElementById("f-ok"); btn.disabled = true;
     try {
       const p = await ensureProduct(val("f-prod"), val("f-new"));
-      await S.fb.F.addDoc(userCol("purchases"), { productId: p.id, productName: p.name, qty: q, unitCost: c, tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() });
-      closeSheet(); toast(`Compra guardada: ${usd(q * c)}`);
+      const docData = { productId: p.id, productName: p.name, qty: q, unitCost: c, tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() };
+      if (precioVenta > 0) docData.precioVenta = precioVenta;
+      if (bulto) docData.bulto = bulto;
+      await S.fb.F.addDoc(userCol("purchases"), docData);
+      if (precioVenta > 0) await S.fb.F.setDoc(S.fb.F.doc(S.fb.db, "users", S.user.uid, "products", p.id), { precioVenta }, { merge: true });
+      closeSheet(); toast(`Compra guardada: ${usd(q * c)}${precioVenta > 0 ? ` · vender a ${usd(precioVenta)} c/u` : ""}`);
     } catch (e) { btn.disabled = false; err.textContent = e.message || String(e); }
   };
 }
@@ -1237,6 +1359,9 @@ function sheetVenta(type = "contado", custId) {
     const tot = q * pr, cost = q * avg, g = tot - cost;
     document.getElementById("f-prev").innerHTML = `${ty === "fiado" ? "Fías" : "Vendes"}: <b>${qtyFmt(q)} × ${usd(pr)} = ${usd(tot)}</b> · ${bsOnly(tot)}<br>Te costaron: <b>${usd(cost)}</b> · ${bsOnly(cost)}<br>Ganancia: <b class="${g >= 0 ? "green" : "red"}">${g >= 0 ? "+" : "−"}${usd(Math.abs(g))}</b> · ${bsOnly(g)}${p && q > p.qty + 1e-9 ? `<br><span class="red">Ojo: solo te quedan ${qtyFmt(p.qty)}.</span>` : ""}`;
   };
+  const fillPrice = () => { const p = S.data.products.find((x) => x.id === val("f-prod")); if (p && p.precioVenta > 0) document.getElementById("f-price").value = String(p.precioVenta).replace(".", ","); };
+  document.getElementById("f-prod").addEventListener("change", () => { fillPrice(); prev(); });
+  fillPrice();
   document.getElementById("ov").addEventListener("input", prev);
   prev();
   document.getElementById("f-ok").onclick = async () => {
