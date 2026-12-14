@@ -95,26 +95,36 @@ const tsToMs = (v) => (v && typeof v.toMillis === "function" ? v.toMillis() : ty
 /** Recorre compras y ventas en orden y calcula costo promedio, ganancia por venta e inventario. */
 /** base (opcional) = estado guardado de todo lo anterior a base.asOf: { asOf, prod: {id: {qty,cost,bought,sold,n}}, debts: {id: {f,p,n}} }.
  *  Así la app solo escucha lo reciente y el inventario, el costo promedio y las deudas siguen exactos. */
-export function compute({ products = [], purchases = [], sales = [], customers = [], payments = [] }, base = null) {
+export function compute({ products = [], purchases = [], sales = [], customers = [], payments = [], consumos = [] }, base = null) {
   const prod = {};
   const asOf = base ? Number(base.asOf) || 0 : -Infinity;
   if (base) {
-    for (const [id, b] of Object.entries(base.prod || {})) prod[id] = { id, name: b.n || "Producto", qty: Number(b.qty) || 0, cost: Number(b.cost) || 0, bought: Number(b.bought) || 0, sold: Number(b.sold) || 0 };
+    for (const [id, b] of Object.entries(base.prod || {})) prod[id] = { id, name: b.n || "Producto", qty: Number(b.qty) || 0, cost: Number(b.cost) || 0, bought: Number(b.bought) || 0, sold: Number(b.sold) || 0, consumed: Number(b.m) || 0 };
     const after = (x) => !((x.at || 0) < asOf);
-    purchases = purchases.filter(after); sales = sales.filter(after); payments = payments.filter(after);
+    purchases = purchases.filter(after); sales = sales.filter(after); payments = payments.filter(after); consumos = consumos.filter(after);
   }
-  for (const p of products) prod[p.id] = { ...p, qty: 0, cost: 0, bought: 0, sold: 0, ...(prod[p.id] ? { qty: prod[p.id].qty, cost: prod[p.id].cost, bought: prod[p.id].bought, sold: prod[p.id].sold } : {}) };
+  for (const p of products) prod[p.id] = { ...p, qty: 0, cost: 0, bought: 0, sold: 0, consumed: 0, ...(prod[p.id] ? { qty: prod[p.id].qty, cost: prod[p.id].cost, bought: prod[p.id].bought, sold: prod[p.id].sold, consumed: prod[p.id].consumed } : {}) };
   const events = [
     ...purchases.map((x) => ({ t: "c", x })),
     ...sales.map((x) => ({ t: "v", x })),
-  ].sort((a, b) => (a.x.at || 0) - (b.x.at || 0) || (a.t === "c" ? -1 : 1));
-  const saleInfo = {};
+    ...consumos.map((x) => ({ t: "m", x })),
+  ].sort((a, b) => (a.x.at || 0) - (b.x.at || 0) || (a.t === "c" ? -1 : b.t === "c" ? 1 : 0));
+  const saleInfo = {}, consumoInfo = {};
   for (const e of events) {
-    const p = prod[e.x.productId] || (prod[e.x.productId] = { id: e.x.productId, name: e.x.productName || "Producto", qty: 0, cost: 0, bought: 0, sold: 0 });
+    const p = prod[e.x.productId] || (prod[e.x.productId] = { id: e.x.productId, name: e.x.productName || "Producto", qty: 0, cost: 0, bought: 0, sold: 0, consumed: 0 });
     if (e.t === "c") {
       p.qty += e.x.qty;
       p.cost += e.x.qty * e.x.unitCost;
       p.bought += e.x.qty;
+    } else if (e.t === "m") {
+      // 🍽️ Consumo/merma: sale del inventario y se pierde solo el costo promedio.
+      const avg = p.qty > 0 ? p.cost / p.qty : (Number(e.x.unitCost) || 0);
+      const costOf = avg * e.x.qty;
+      consumoInfo[e.x.id] = { avg, cost: costOf };
+      p.qty -= e.x.qty;
+      p.cost -= costOf;
+      if (p.qty <= 1e-9) { p.qty = Math.max(0, p.qty); if (p.qty === 0) p.cost = 0; }
+      p.consumed = (p.consumed || 0) + e.x.qty;
     } else {
       const avg = p.qty > 0 ? p.cost / p.qty : (e.x.unitCostFallback || 0);
       const costOf = avg * e.x.qty;
@@ -138,15 +148,15 @@ export function compute({ products = [], purchases = [], sales = [], customers =
     d.paid += pay.amount;
   }
   for (const d of Object.values(debts)) d.balance = r2(d.fiado - d.paid);
-  return { prod, saleInfo, debts };
+  return { prod, saleInfo, consumoInfo, debts };
 }
 
 /** Pasa a la base todo lo que hay entre base.asOf y newAsOf (los documentos ya vienen filtrados por fecha). */
-export function rollBase(base, { purchases = [], sales = [], payments = [] }, newAsOf) {
-  const c = compute({ products: [], purchases, sales, customers: [], payments }, base && !base.reset ? base : null);
+export function rollBase(base, { purchases = [], sales = [], payments = [], consumos = [] }, newAsOf) {
+  const c = compute({ products: [], purchases, sales, customers: [], payments, consumos }, base && !base.reset ? base : null);
   const r6 = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
   const prod = {}, debts = {};
-  for (const [id, p] of Object.entries(c.prod)) prod[id] = { qty: r6(p.qty), cost: r6(p.cost), bought: r6(p.bought), sold: r6(p.sold), n: p.name || "Producto" };
+  for (const [id, p] of Object.entries(c.prod)) prod[id] = { qty: r6(p.qty), cost: r6(p.cost), bought: r6(p.bought), sold: r6(p.sold), m: r6(p.consumed || 0), n: p.name || "Producto" };
   for (const [id, d] of Object.entries(c.debts)) debts[id] = { f: r6(d.fiado), p: r6(d.paid), n: d.name || "Cliente" };
   return { asOf: newAsOf, prod, debts };
 }
@@ -229,10 +239,12 @@ export function totals(data, calc, period) {
   for (const p of data.payments) if (inPeriod(p.at, period)) cobrado += p.amount;
   let gastos = 0;
   for (const g of data.expenses || []) if (inPeriod(g.at, period)) gastos += Number(g.amount) || 0;
+  let consumos = 0;
+  for (const m of data.consumos || []) if (inPeriod(m.at, period)) consumos += (calc.consumoInfo?.[m.id]?.cost) ?? (Number(m.qty) || 0) * (Number(m.unitCost) || 0);
   const porCobrar = Object.values(calc.debts).reduce((a, d) => a + Math.max(0, d.balance), 0);
   const inventario = Object.values(calc.prod).reduce((a, p) => a + Math.max(0, p.cost), 0);
-  const ganancia = vendido - costo;
-  return { vendido, contado, fiado, costo, ganancia, gastado, cobrado, porCobrar, inventario, gastos, queda: ganancia - gastos };
+  const ganancia = vendido - costo - consumos;
+  return { vendido, contado, fiado, costo, consumos, ganancia, gastado, cobrado, porCobrar, inventario, gastos, queda: ganancia - gastos };
 }
 
 /** 🏆 Ganancia por producto en un período: lo vendido y lo ya cobrado.
@@ -270,29 +282,39 @@ export function gananciaPorProducto(data, calc, period = "todo", now = Date.now(
     r.vendido += i.total; r.costo += i.cost; r.ganancia += i.profit; r.cobrado += cobrado;
     r.gananciaCobrada += i.total > 0 ? i.profit * (cobrado / i.total) : 0;
   }
+  // 🍽️ Consumo/merma del período: baja la ganancia (vendida y cobrada) solo por el costo.
+  for (const m of data.consumos || []) {
+    if (!inPeriod(m.at, period, now)) continue;
+    const costoM = (calc.consumoInfo?.[m.id]?.cost) ?? (Number(m.qty) || 0) * (Number(m.unitCost) || 0);
+    const r = porProd[m.productId] ||= { id: m.productId, name: calc.prod[m.productId]?.name || m.productName || "Producto",
+      unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0 };
+    r.consumidas = (r.consumidas || 0) + (Number(m.qty) || 0);
+    r.costoConsumo = (r.costoConsumo || 0) + costoM;
+    r.ganancia -= costoM; r.gananciaCobrada -= costoM;
+  }
   const finish = (r) => ({ ...r, porCobrar: r.vendido - r.cobrado, margen: r.vendido > 0 ? (r.ganancia / r.vendido) * 100 : null });
   const rows = Object.values(porProd).map(finish).sort((a, b) => b.ganancia - a.ganancia || b.vendido - a.vendido);
-  const t = { unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0 };
-  for (const r of rows) for (const k of Object.keys(t)) t[k] += r[k];
+  const t = { unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0, consumidas: 0, costoConsumo: 0 };
+  for (const r of rows) for (const k of Object.keys(t)) t[k] += r[k] || 0;
   return { rows, totals: finish(t) };
 }
 
 // ---------- estado ----------
 const S = {
   fb: null, user: null, profile: null, isAdmin: false,
-  data: { products: [], purchases: [], sales: [], customers: [], payments: [], expenses: [] },
+  data: { products: [], purchases: [], sales: [], customers: [], payments: [], expenses: [], consumos: [] },
   cobro: cleanCobro({}), tasa: 0, rateSource: "manual", rateDate: null, manualTasa: 0, rateErr: false, rateLoading: false, period: "hoy", gpPeriod: "mes", tab: "inicio", unsub: [], adminUsers: [], adminUnsub: null,
   deferredPrompt: null,
   cutoff: 0, base: null, old: null, oldLoading: false,
 };
 // Lo que crece todos los días se escucha solo desde el lunes/ayer; lo viejo se carga una vez cuando hace falta.
-const GROW = ["purchases", "sales", "payments"];
+const GROW = ["purchases", "sales", "payments", "consumos"];
 const baseReady = () => !!(S.base && !S.base.reset && S.base.asOf >= S.cutoff);
 /** Datos para las cuentas: si ya se cargó todo el historial, todo junto; si no, lo reciente + la base. */
 function D() {
   if (!S.old) return S.data;
   const m = (c) => [...S.old[c].filter((x) => !((x.at || 0) >= S.cutoff)), ...S.data[c]];
-  return { ...S.data, purchases: m("purchases"), sales: m("sales"), payments: m("payments") };
+  return { ...S.data, purchases: m("purchases"), sales: m("sales"), payments: m("payments"), consumos: m("consumos") };
 }
 const computeNow = () => (S.old ? compute(D()) : compute(S.data, baseReady() ? S.base : null));
 let oldP = null, oldFailAt = 0;
@@ -316,9 +338,9 @@ async function ensureBase() {
   try {
     const get = F.getDocsFromServer || F.getDocs; // del servidor: el caché del teléfono ya no tiene lo viejo completo
     const q = (c) => get(F.query(userCol(c), ...(from > 0 ? [F.where("at", ">=", from)] : []), F.where("at", "<", to))).then((qs) => qs.docs.map((d) => ({ id: d.id, ...d.data() })));
-    const [purchases, sales, payments] = await Promise.all(GROW.map(q));
+    const [purchases, sales, payments, consumos] = await Promise.all(GROW.map(q));
     if (S.user?.uid !== uid) return;
-    const nb = rollBase(start, { purchases, sales, payments }, to);
+    const nb = rollBase(start, { purchases, sales, payments, consumos }, to);
     S.base = nb; scheduleRender();
     if (!readOnly()) F.setDoc(settingsRef(), { base: nb }, { mergeFields: ["base"] }).catch(() => {});
   } catch (e) { console.warn("base", e); }
@@ -659,7 +681,7 @@ function stopListeners() {
 async function onUser(user) {
   stopListeners();
   S.user = user; S.profile = null; S.isAdmin = false;
-  S.data = { products: [], purchases: [], sales: [], customers: [], payments: [], expenses: [] };
+  S.data = { products: [], purchases: [], sales: [], customers: [], payments: [], expenses: [], consumos: [] };
   if (!user) return renderAuth();
   const { db, F } = S.fb;
   const email = (user.email || "").toLowerCase();
@@ -709,7 +731,7 @@ function startDataIfAllowed() {
   if (USAGE && !S.usoOpened) { S.usoOpened = true; USAGE.open(); }
   const uid = S.user.uid;
   S.cutoff = windowStart(Date.now()); S.base = null; S.old = null;
-  for (const col of ["products", "purchases", "sales", "customers", "payments", "expenses"]) {
+  for (const col of ["products", "purchases", "sales", "customers", "payments", "expenses", "consumos"]) {
     const ref = GROW.includes(col) ? F.query(F.collection(db, "users", uid, col), F.where("at", ">=", S.cutoff)) : F.collection(db, "users", uid, col);
     dataUnsub.push(F.onSnapshot(ref, (qs) => {
       S.data[col] = qs.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -844,13 +866,13 @@ async function exportJson() {
   try { await loadOld(); } catch { return; }
   const D0 = D();
   const strip = (arr) => (arr || []).map((o) => { const c = { ...o }; for (const k of Object.keys(c)) { const v = c[k]; if (v && typeof v.toMillis === "function") c[k] = v.toMillis(); } return c; });
-  const data = { app: "cuentas-de-ventas", version: 1, exportedAt: Date.now(), tasa: S.tasa, products: strip(D0.products), purchases: strip(D0.purchases), sales: strip(D0.sales), customers: strip(D0.customers), payments: strip(D0.payments), expenses: strip(D0.expenses) };
+  const data = { app: "cuentas-de-ventas", version: 1, exportedAt: Date.now(), tasa: S.tasa, products: strip(D0.products), purchases: strip(D0.purchases), sales: strip(D0.sales), customers: strip(D0.customers), payments: strip(D0.payments), expenses: strip(D0.expenses), consumos: strip(D0.consumos) };
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }));
   a.download = `cuentas-de-ventas-${dayKey(Date.now())}.json`;
   document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
 }
-const WRITE_ACTS = new Set(["compra", "venta", "abono", "cliente", "borrar", "tasa", "gasto", "datos-pago"]);
+const WRITE_ACTS = new Set(["compra", "venta", "abono", "cliente", "borrar", "tasa", "gasto", "consumo", "datos-pago"]);
 function planPill(x) {
   if ((x.email || "").toLowerCase() === OWNER_EMAIL) return `<span class="tag g">Dueño · gratis</span>`;
   if ((x.status || "pendiente") !== "aprobado") return "";
@@ -1043,6 +1065,7 @@ function gananciaProductoCard(calc) {
   const margen = (m) => (m == null ? "" : ` · margen ${fmt(m, 1)} %`);
   const row = (r) => `<div class="row"><div class="l"><div class="t">${esc(r.name)}</div>
       <div class="s">${qtyFmt(r.unidades)} vendidas · vendido ${usd(r.vendido)}${margen(r.margen)}</div>
+      ${r.consumidas > 0 ? `<div class="s">🍽️ ${qtyFmt(r.consumidas)} consumo/merma · costo −${usd(r.costoConsumo)}</div>` : ""}
       <div class="s">ganancia cobrada ${usd(r.gananciaCobrada)} · por cobrar ${usd(r.porCobrar)}</div></div>
       <div class="r"><div class="a ${r.ganancia >= 0 ? "green" : "red"}">${signed(r.ganancia)}</div><div class="s">${S.tasa > 0 ? bs(r.ganancia * S.tasa) : ""}</div></div></div>`;
   return `<div class="card" id="gp-card"><h2>🏆 Ganancia por producto</h2>
@@ -1050,21 +1073,21 @@ function gananciaProductoCard(calc) {
     ${need ? `<p class="note">${S.oldLoading ? "⏳ Cargando días anteriores…" : "Sin internet: puede faltar lo fiado de antes."}</p>` : ""}
     ${rows.length ? `<div class="list">${rows.map(row).join("")}
       <div class="row" style="border-top:2px solid var(--border)"><div class="l"><div class="t"><b>Total</b></div>
-        <div class="s">${qtyFmt(t.unidades)} vendidas · vendido ${usd(t.vendido)}${margen(t.margen)}</div>
+        <div class="s">${qtyFmt(t.unidades)} vendidas · vendido ${usd(t.vendido)}${margen(t.margen)}${t.consumidas > 0 ? ` · 🍽️ ${qtyFmt(t.consumidas)} consumo/merma −${usd(t.costoConsumo)}` : ""}</div>
         <div class="s">ganancia cobrada ${usd(t.gananciaCobrada)} · por cobrar ${usd(t.porCobrar)}</div></div>
         <div class="r"><div class="a ${t.ganancia >= 0 ? "green" : "red"}"><b>${signed(t.ganancia)}</b></div><div class="s">${S.tasa > 0 ? bs(t.ganancia * S.tasa) : ""}</div></div></div></div>`
       : `<div class="empty">Sin ventas en este período.</div>`}
-    <p class="note">La ganancia vendida es lo que ganaste al vender; la cobrada es la parte que ya te pagaron. Lo fiado cuenta como cobrado cuando te abonan, empezando por lo más viejo.</p></div>`;
+    <p class="note">La ganancia vendida es lo que ganaste al vender; la cobrada es la parte que ya te pagaron. Lo fiado cuenta como cobrado cuando te abonan, empezando por lo más viejo. El consumo/merma resta solo el costo de lo que salió sin venderse.</p></div>`;
 }
 
 function viewInventario(calc) {
   const items = Object.values(calc.prod).sort((a, b) => a.name.localeCompare(b.name));
   return `<div class="card"><h2>🥐 Inventario</h2>
     ${items.length ? `<div class="list">${items.map((p) => `<div class="row"><div class="l"><div class="t">${esc(p.name)}</div>
-      <div class="s">Compraste ${qtyFmt(p.bought)} · vendiste ${qtyFmt(p.sold)} · costo prom. ${usd(p.qty > 0 ? p.cost / p.qty : 0)}</div></div>
+      <div class="s">Compraste ${qtyFmt(p.bought)} · vendiste ${qtyFmt(p.sold)}${p.consumed > 0 ? ` · 🍽️ consumo/merma ${qtyFmt(p.consumed)}` : ""} · costo prom. ${usd(p.qty > 0 ? p.cost / p.qty : 0)}</div></div>
       <div class="r"><div class="a">${qtyFmt(p.qty)} quedan</div><div class="s">${money(Math.max(0, p.cost))}</div></div></div>`).join("")}</div>`
       : `<div class="empty">Todavía no hay productos. Toca <b>Comprar</b> en Inicio para anotar tu primera compra.</div>`}
-  </div>${gananciaProductoCard(calc)}<button class="btn" data-act="compra">🛒 Anotar compra</button>`;
+  </div>${gananciaProductoCard(calc)}<button class="btn" data-act="compra">🛒 Anotar compra</button><div class="gap"></div><button class="btn sec" data-act="consumo">🍽️ Consumo / merma</button>`;
 }
 
 function viewFiados(calc) {
@@ -1087,6 +1110,7 @@ function opsSorted() {
     ...d.sales.map((x) => ({ k: x.type === "fiado" ? "fiado" : "venta", x })),
     ...d.payments.map((x) => ({ k: "abono", x })),
     ...(d.expenses || []).map((x) => ({ k: "gasto", x })),
+    ...(d.consumos || []).map((x) => ({ k: "consumo", x })),
   ].sort((a, b) => (b.x.at || 0) - (a.x.at || 0));
 }
 function opRow(o, calc, withDel) {
@@ -1101,6 +1125,12 @@ function opRow(o, calc, withDel) {
   if (o.k === "gasto") {
     return `<div class="row buy"><div class="l"><div class="t"><span class="tag r">GASTO</span>${esc(x.note || "De la ganancia")}</div><div class="s">${whenFmt(x.at)} ${del}</div></div>
       <div class="r"><div class="a red">−${usd(x.amount)}</div><div class="s">${bsRec(x.amount, x)}</div></div></div>`;
+  }
+  if (o.k === "consumo") {
+    const costoM = (calc.consumoInfo?.[x.id]?.cost) ?? x.qty * (Number(x.unitCost) || 0);
+    const mot = { consumo: "CONSUMO", merma: "MERMA", regalo: "REGALO", danado: "DAÑADO" }[x.motivo] || "CONSUMO";
+    return `<div class="row buy"><div class="l"><div class="t"><span class="tag r">🍽️ ${mot}</span>${esc(x.productName)}</div><div class="s">${qtyFmt(x.qty)} × costo ${usd(x.qty > 0 ? costoM / x.qty : 0)}${x.nota ? " · " + esc(x.nota) : ""} · ${whenFmt(x.at)} ${del}</div></div>
+      <div class="r"><div class="a red">−${usd(costoM)}</div><div class="s">${bsRec(costoM, x)}</div></div></div>`;
   }
   if (o.k === "abono") {
     return `<div class="row pay"><div class="l"><div class="t"><span class="tag v">ABONO</span>${esc(x.customerName)}</div><div class="s">${x.full ? "Pagó todo · " : ""}${whenFmt(x.at)} ${del}</div></div>
@@ -1499,12 +1529,13 @@ function gananciaCard(t, perLabel) {
   return `<div class="card"><h3>💸 Ganancia que te queda · ${perLabel}</h3>
     <div class="list">
       <div class="row"><div class="l"><div class="t">Ganancia</div></div><div class="r"><div class="a ${t.ganancia >= 0 ? "green" : "red"}">${t.ganancia >= 0 ? "+" : "−"}${usd(Math.abs(t.ganancia))}</div></div></div>
+      ${t.consumos > 0.004 ? `<div class="row"><div class="l"><div class="t">🍽️ Consumo / merma (costo)</div></div><div class="r"><div class="a red">−${usd(t.consumos)}</div></div></div>` : ""}
       <div class="row"><div class="l"><div class="t">Gastado de la ganancia</div></div><div class="r"><div class="a red">−${usd(t.gastos)}</div></div></div>
       <div class="row"><div class="l"><div class="t"><b>Te queda de ganancia</b></div></div><div class="r"><div class="a ${q >= 0 ? "green" : "red"}"><b>${q >= 0 ? "" : "−"}${usd(Math.abs(q))}</b></div><div class="s">${bsOnly(q)}</div></div></div>
     </div>
     ${q < -0.004 ? `<p class="note red">Ojo: gastaste más de lo que ganaste. Estás tocando la plata de la mercancía.</p>` : ""}
     ${t.porCobrar > 0.004 ? `<p class="note">Todavía te deben ${usd(t.porCobrar)} de fiado. Parte de tu ganancia está ahí, así que no la gastes antes de cobrarla.</p>` : ""}
-    <button class="btn sec" data-act="gasto">💸 Gasté de la ganancia</button></div>`;
+    <button class="btn sec" data-act="gasto">💸 Gasté de la ganancia</button><div class="gap"></div><button class="btn sec" data-act="consumo">🍽️ Consumo / merma</button></div>`;
 }
 
 function sheetGasto() {
@@ -1528,6 +1559,55 @@ function sheetGasto() {
     try {
       await S.fb.F.addDoc(userCol("expenses"), { amount: r2(a), note: val("f-gnote").trim().slice(0, 80), tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() });
       closeSheet(); toast(`Gasto guardado: ${usd(a)}`);
+    } catch (e) { btn.disabled = false; err.textContent = e.message || String(e); }
+  };
+}
+
+
+// 🍽️ Consumo / merma: sale del inventario sin venderse (se lo comieron, se dañó, se regaló).
+// Se pierde solo el costo promedio; no suma venta, ni cobrado, ni deuda.
+const MOTIVOS = [["consumo", "🍽️ Consumo"], ["merma", "📉 Merma"], ["regalo", "🎁 Regalo"], ["danado", "💥 Dañado"]];
+function sheetConsumo() {
+  const calc = computeNow();
+  const items = Object.values(calc.prod).filter((p) => p.qty > 1e-9).sort((a, b) => a.name.localeCompare(b.name));
+  if (!items.length) { toast("No tienes mercancía en inventario"); return; }
+  openSheet("🍽️ Consumo / merma", `<p class="note">Para lo que salió del inventario sin venderse: se lo comieron, se dañó, se venció o lo regalaste. Se descuenta solo el <b>costo</b>, no el precio de venta, y no suma venta ni deuda.</p>
+    <label class="f" for="f-prod">Producto</label><select id="f-prod" class="in">${items.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} — quedan ${qtyFmt(p.qty)}</option>`).join("")}</select>
+    <div id="f-stock" class="note" style="margin-top:4px"></div>
+    ${numField("f-qty", "Cantidad", "Ej: 1", "1")}
+    <label class="f">Motivo</label>
+    <div class="chips2" id="f-motivos">${MOTIVOS.map(([k, l], i) => `<button type="button" class="chip2 ${i === 0 ? "on" : ""}" data-motivo="${k}">${l}</button>`).join("")}</div>
+    <label class="f" for="f-nota">Nota (opcional)</label><input id="f-nota" class="in" maxlength="80" placeholder="Ej: se la comió mi novia">
+    <div class="preview" id="f-prev"></div>
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar consumo</button>`);
+  let motivo = "consumo";
+  document.querySelectorAll("#f-motivos [data-motivo]").forEach((b) => (b.onclick = () => {
+    motivo = b.dataset.motivo;
+    document.querySelectorAll("#f-motivos [data-motivo]").forEach((x) => x.classList.toggle("on", x === b));
+  }));
+  const prev = () => {
+    const p = calc.prod[val("f-prod")]; if (!p) return;
+    const avg = p.qty > 0 ? p.cost / p.qty : 0;
+    document.getElementById("f-stock").textContent = `Quedan ${qtyFmt(p.qty)} · costo promedio ${usd(avg)} c/u`;
+    const q = parseNum(val("f-qty"));
+    document.getElementById("f-prev").innerHTML = q > 0
+      ? `Salen <b>${qtyFmt(q)} ${esc(p.name)}</b> del inventario.<br>Se descuenta el costo: <b class="red">−${usd(q * avg)}</b> · ${bsOnly(q * avg)}<br>Te quedarán: <b>${qtyFmt(Math.max(0, p.qty - q))}</b>${q > p.qty + 1e-9 ? `<br><span class="red">Ojo: solo te quedan ${qtyFmt(p.qty)}.</span>` : ""}`
+      : "Escribe la cantidad para ver la cuenta.";
+  };
+  document.getElementById("ov").addEventListener("input", prev);
+  document.getElementById("f-prod").addEventListener("change", prev);
+  prev();
+  document.getElementById("f-ok").onclick = async () => {
+    const err = document.getElementById("f-err"); err.textContent = "";
+    const p = calc.prod[val("f-prod")]; const q = parseNum(val("f-qty"));
+    if (!p) return (err.textContent = "Escoge el producto.");
+    if (!(q > 0)) return (err.textContent = "Escribe la cantidad.");
+    if (q > p.qty + 1e-9) return (err.textContent = `Solo te quedan ${qtyFmt(p.qty)} de ${p.name}.`);
+    const avg = p.qty > 0 ? p.cost / p.qty : 0;
+    const btn = document.getElementById("f-ok"); btn.disabled = true;
+    try {
+      await S.fb.F.addDoc(userCol("consumos"), { productId: p.id, productName: p.name, qty: q, motivo, nota: val("f-nota").trim().slice(0, 80), unitCost: Math.round(avg * 1e6) / 1e6, tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() });
+      closeSheet(); toast(`🍽️ Consumo guardado: −${usd(q * avg)} de costo`);
     } catch (e) { btn.disabled = false; err.textContent = e.message || String(e); }
   };
 }
@@ -1786,6 +1866,7 @@ function bindCommon() {
       else if (a === "venta") sheetVenta(el.dataset.type);
       else if (a === "abono") sheetAbono();
       else if (a === "gasto") sheetGasto();
+      else if (a === "consumo") sheetConsumo();
       else if (a === "cliente") sheetCliente();
       else if (a === "datos-pago") sheetDatosPago();
       else if (a === "cliente-ver") sheetClienteVer(el.dataset.id);
@@ -1795,7 +1876,7 @@ function bindCommon() {
       else if (a === "plan") changePlan(el.dataset.id, Number(el.dataset.m));
       else if (a === "precio") sheetPrecio(el.dataset.id);
       else if (a === "borrar") {
-        const col = { compra: "purchases", venta: "sales", fiado: "sales", abono: "payments", gasto: "expenses" }[el.dataset.k];
+        const col = { compra: "purchases", venta: "sales", fiado: "sales", abono: "payments", gasto: "expenses", consumo: "consumos" }[el.dataset.k];
         if (!confirm("¿Borrar este movimiento? Las cuentas se recalculan.")) return;
         const x = (D()[col] || []).find((o) => o.id === el.dataset.id);
         try {
