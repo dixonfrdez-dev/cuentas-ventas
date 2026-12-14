@@ -304,28 +304,41 @@ export function gananciaPorProducto(data, calc, period = "todo", now = Date.now(
  *  OJO definiciones del código: totals().ganancia (vendida) y gananciaCobrada YA
  *  restan el costo del consumo/merma; los gastos van aparte (queda = ganancia − gastos).
  *  Por eso el consumo NO se resta otra vez aquí.
- *  efectivo = capital neto + cobrado (contado + abonos) − compras − gastos − retiros de ganancia.
- *  Cuadre: efectivo + inventario + por cobrar = capital neto + ganancia vendida − gastos − retiros.
- *  Disponible para pasarle = ganancia cobrada − gastos − retiros ya hechos (nunca negativo),
- *  y no puede pasar del efectivo que debería haber. */
+ *  efectivo = capital neto + cobrado (contado + abonos) − compras − gastos − retiros de ganancia
+ *  − pagos de capital con ganancia.
+ *  Cuadre: efectivo + inventario + por cobrar = capital neto + ganancia vendida − gastos − retiros
+ *  − pagos de capital.
+ *  Disponible para pasarle = ganancia cobrada − gastos − retiros ya hechos − pagos de capital
+ *  (nunca negativo), y no puede pasar del efectivo que debería haber.
+ *  Capital prestado vs propio: aporte/retiro_capital llevan dueno ("prestado"|"propio");
+ *  los aportes viejos sin dueno cuentan como prestado. «Pagar capital con ganancia»
+ *  (pago_capital): prestado −monto, propio +monto (total igual), disponible −monto y
+ *  efectivo −monto (la plata sale para pagarle al que prestó). Ej: prestaron $22,
+ *  gana $10 cobrados y los paga: prestado $12, propio $10, total $22, disponible $0. */
 export function liquidacion(data, calc) {
   const t = totals(data, calc, "todo");
   const gp = gananciaPorProducto(data, calc, "todo").totals;
-  let aportado = 0, retiradoCapital = 0, retirosGanancia = 0;
+  let aportado = 0, retiradoCapital = 0, retirosGanancia = 0, pagosCapital = 0;
+  let aportadoPrestado = 0, aportadoPropio = 0, retiradoPrestado = 0, retiradoPropio = 0;
   for (const m of data.capital || []) {
     const a = Number(m.amount) || 0;
-    if (m.tipo === "aporte") aportado += a;
-    else if (m.tipo === "retiro_capital") retiradoCapital += a;
+    const propio = m.dueno === "propio";
+    if (m.tipo === "aporte") { aportado += a; if (propio) aportadoPropio += a; else aportadoPrestado += a; }
+    else if (m.tipo === "retiro_capital") { retiradoCapital += a; if (propio) retiradoPropio += a; else retiradoPrestado += a; }
     else if (m.tipo === "retiro_ganancia") retirosGanancia += a;
+    else if (m.tipo === "pago_capital") pagosCapital += a;
   }
-  const capitalNeto = aportado - retiradoCapital;
+  const capitalPrestado = aportadoPrestado - retiradoPrestado - pagosCapital;
+  const capitalPropio = aportadoPropio - retiradoPropio + pagosCapital;
+  const capitalNeto = capitalPrestado + capitalPropio;
   const cobradoTotal = t.contado + t.cobrado;
-  const efectivo = capitalNeto + cobradoTotal - t.gastado - t.gastos - retirosGanancia;
+  const efectivo = capitalNeto + cobradoTotal - t.gastado - t.gastos - retirosGanancia - pagosCapital;
   const total = efectivo + t.inventario + t.porCobrar;
-  const deberia = capitalNeto + t.ganancia - t.gastos - retirosGanancia;
-  const disponible = Math.max(0, gp.gananciaCobrada - t.gastos - retirosGanancia);
+  const deberia = capitalNeto + t.ganancia - t.gastos - retirosGanancia - pagosCapital;
+  const disponible = Math.max(0, gp.gananciaCobrada - t.gastos - retirosGanancia - pagosCapital);
   const disponibleEfectivo = Math.min(disponible, Math.max(0, efectivo));
-  return { aportado, retiradoCapital, capitalNeto, retirosGanancia,
+  return { aportado, retiradoCapital, capitalNeto, retirosGanancia, pagosCapital,
+    aportadoPrestado, aportadoPropio, retiradoPrestado, retiradoPropio, capitalPrestado, capitalPropio,
     inventario: t.inventario, porCobrar: t.porCobrar, efectivo, total, deberia,
     diferencia: total - deberia, cuadra: Math.abs(total - deberia) <= 0.01,
     vendido: t.vendido, compras: t.gastado, cobradoTotal,
@@ -1170,7 +1183,8 @@ function opRow(o, calc, withDel) {
       <div class="r"><div class="a red">−${usd(costoM)}</div><div class="s">${bsRec(costoM, x)}</div></div></div>`;
   }
   if (o.k === "capital") {
-    const cap = { aporte: ["💰 APORTE DE CAPITAL", "+", "green"], retiro_capital: ["💰 RETIRO DE CAPITAL", "−", "red"], retiro_ganancia: ["💰 RETIRO DE GANANCIA", "−", "green"] }[x.tipo] || ["💰 CAPITAL", "", ""];
+    const propio = x.dueno === "propio";
+    const cap = { aporte: [`💰 APORTE CAPITAL ${propio ? "PROPIO" : "PRESTADO"}`, "+", "green"], retiro_capital: [`💰 RETIRO CAPITAL ${propio ? "PROPIO" : "PRESTADO"}`, "−", "red"], retiro_ganancia: ["💰 RETIRO DE GANANCIA", "−", "green"], pago_capital: ["💰 PAGO DE CAPITAL CON GANANCIA", "−", "red"] }[x.tipo] || ["💰 CAPITAL", "", ""];
     return `<div class="row ${x.tipo === "aporte" ? "pay" : "buy"}"><div class="l"><div class="t"><span class="tag ${x.tipo === "aporte" ? "g" : "p"}">${cap[0]}</span></div><div class="s">${x.nota ? esc(x.nota) + " · " : ""}${whenFmt(x.at)} ${del}</div></div>
       <div class="r"><div class="a ${cap[2]}">${cap[1]}${usd(x.amount)}</div><div class="s">${bsRec(x.amount, x)}</div></div></div>`;
   }
@@ -1659,6 +1673,10 @@ function sheetConsumo() {
 // hechos) es lo que se puede pasar a otra cuenta sin tocar el capital, que sigue
 // trabajando entre efectivo, inventario y fiados por cobrar.
 const capitalNetoDe = (movs) => (movs || []).reduce((a, m) => a + (m.tipo === "aporte" ? Number(m.amount) || 0 : m.tipo === "retiro_capital" ? -(Number(m.amount) || 0) : 0), 0);
+const capitalSplitDe = (movs) => { let prestado = 0, propio = 0; for (const m of movs || []) { const a = Number(m.amount) || 0;
+  if (m.tipo === "aporte") { if (m.dueno === "propio") propio += a; else prestado += a; }
+  else if (m.tipo === "retiro_capital") { if (m.dueno === "propio") propio -= a; else prestado -= a; }
+  else if (m.tipo === "pago_capital") { prestado -= a; propio += a; } } return { prestado, propio }; };
 function capitalCard() {
   const movs = S.data.capital || [];
   if (!movs.length) return `<div class="card"><h3>💰 Capital y liquidación</h3>
@@ -1666,10 +1684,13 @@ function capitalCard() {
     <button class="btn" data-act="capital" data-tipo="aporte">💰 Anotar capital inicial</button><div class="gap"></div>
     <button class="btn sec" data-act="capital-ver">Ver liquidación</button></div>`;
   const neto = capitalNetoDe(movs);
+  const split = capitalSplitDe(movs);
   const disp = S.old ? liquidacion(D(), computeNow()).disponibleEfectivo : null;
   return `<div class="card"><h3>💰 Capital y liquidación</h3>
     <div class="list">
       <div class="row"><div class="l"><div class="t">Capital de trabajo</div></div><div class="r"><div class="a">${usd(neto)}</div><div class="s">${bsOnly(neto)}</div></div></div>
+      <div class="row"><div class="l"><div class="t">Capital prestado</div></div><div class="r"><div class="a">${usd(split.prestado)}</div><div class="s">${bsOnly(split.prestado)}</div></div></div>
+      <div class="row"><div class="l"><div class="t">Capital propio</div></div><div class="r"><div class="a green">${usd(split.propio)}</div><div class="s">${bsOnly(split.propio)}</div></div></div>
       ${disp != null ? `<div class="row"><div class="l"><div class="t">Disponible para retirar de ganancia</div></div><div class="r"><div class="a green">${usd(disp)}</div><div class="s">${bsOnly(disp)}</div></div></div>` : ""}
     </div>
     <button class="btn" data-act="capital-ver">💰 Ver liquidación</button></div>`;
@@ -1687,7 +1708,9 @@ function sheetCapital() {
     <div class="list">
       ${row("Capital aportado", usd(L.aportado))}
       ${L.retiradoCapital > 0.004 ? row("Retiros de capital", "−" + usd(L.retiradoCapital), "red") : ""}
-      ${row("Capital de trabajo (neto)", signed(L.capitalNeto), "", true)}
+      ${row("Capital prestado", signed(L.capitalPrestado), L.capitalPrestado > 0.004 ? "red" : "")}
+      ${row("Capital propio", signed(L.capitalPropio), "green")}
+      ${row("Capital total de trabajo", signed(L.capitalNeto), "", true)}
       ${row("Mercancía en inventario (a costo)", usd(L.inventario))}
       ${row("Por cobrar (fiado)", usd(L.porCobrar), L.porCobrar > 0.004 ? "red" : "")}
       ${row("Efectivo que debería haber", signed(L.efectivo), L.efectivo < -0.004 ? "red" : "")}
@@ -1699,49 +1722,62 @@ function sheetCapital() {
       ${L.consumos > 0.004 ? row("🍽️ Consumo / merma (ya restado arriba)", "−" + usd(L.consumos), "red") : ""}
       ${row("Gastos de la ganancia", "−" + usd(L.gastos), "red")}
       ${L.retirosGanancia > 0.004 ? row("Retiros de ganancia ya hechos", "−" + usd(L.retirosGanancia), "red") : ""}
+      ${L.pagosCapital > 0.004 ? row("Pagos de capital con ganancia", "−" + usd(L.pagosCapital), "red") : ""}
     </div>
     <div class="preview" style="margin-top:10px">💸 <b>Disponible para pasarle: ${usd(L.disponibleEfectivo)}</b>${S.tasa > 0 ? ` · ${bs(L.disponibleEfectivo * S.tasa)}` : ""}<br>
-    Es la ganancia ya cobrada, menos gastos y retiros anteriores. El capital (${usd(L.capitalNeto)}) queda trabajando entre efectivo, inventario y fiados.
+    Es la ganancia ya cobrada, menos gastos, retiros y pagos de capital anteriores. El capital (${usd(L.capitalNeto)}: ${usd(L.capitalPrestado)} prestado y ${usd(L.capitalPropio)} propio) queda trabajando entre efectivo, inventario y fiados.
     ${L.faltaEfectivo > 0.004 ? `<br><span class="red">Ojo: la ganancia disponible es ${usd(L.disponible)}, pero en efectivo solo debería haber ${usd(Math.max(0, L.efectivo))}. El resto está en mercancía o fiado por cobrar.</span>` : ""}
     ${L.efectivo < -0.004 ? `<br><span class="red">Ojo: el efectivo sale negativo. Revisa si falta anotar un aporte de capital o si gastaste de más.</span>` : ""}</div>
-    <p class="note">${L.cuadra ? "✅ Cuadra: efectivo + inventario + por cobrar = capital + ganancia vendida − gastos − retiros." : `⚠️ No cuadra por ${usd(Math.abs(L.diferencia))}. Puede ser mercancía vendida sin stock, un abono de más o un movimiento borrado. Revisa el historial.`}</p>
+    <p class="note">${L.cuadra ? "✅ Cuadra: efectivo + inventario + por cobrar = capital + ganancia vendida − gastos − retiros − pagos de capital." : `⚠️ No cuadra por ${usd(Math.abs(L.diferencia))}. Puede ser mercancía vendida sin stock, un abono de más o un movimiento borrado. Revisa el historial.`}</p>
     <button class="btn" data-cap-tipo="retiro_ganancia">💸 Anotar retiro de ganancia</button><div class="gap"></div>
+    <button class="btn sec" data-cap-tipo="pago_capital">🤝 Pagar capital con ganancia</button><div class="gap"></div>
     <div class="two"><button class="btn sec" data-cap-tipo="aporte">➕ Aporte de capital</button><button class="btn sec" data-cap-tipo="retiro_capital">➖ Retiro de capital</button></div>
     <div class="gap"></div><button class="btn sec" data-close>Cerrar</button>`;
     body.querySelectorAll("[data-cap-tipo]").forEach((b) => (b.onclick = () => { if (readOnly()) return sheetPago(); sheetCapitalMov(b.dataset.capTipo); }));
   };
   loadOld().then(() => draw(false)).catch(() => draw(true));
 }
-const CAP_TITULOS = { aporte: "➕ Aporte de capital", retiro_capital: "➖ Retiro de capital", retiro_ganancia: "💸 Retiro de ganancia" };
+const CAP_TITULOS = { aporte: "➕ Aporte de capital", retiro_capital: "➖ Retiro de capital", retiro_ganancia: "💸 Retiro de ganancia", pago_capital: "🤝 Pagar capital con ganancia" };
 function sheetCapitalMov(tipo = "aporte") {
   const notas = {
-    aporte: "Plata que entra al negocio para trabajar: el capital inicial (ej: los $22 prestados) o un aporte extra. No es ganancia.",
-    retiro_capital: "Plata del capital que sacas del negocio (ej: devolver parte de lo prestado). Baja tu capital de trabajo.",
+    aporte: "Plata que entra al negocio para trabajar: el capital inicial (ej: los $22 prestados) o un aporte extra. No es ganancia. Di si es prestado (de otra persona) o propio (tuyo).",
+    retiro_capital: "Plata del capital que sacas del negocio (ej: devolver parte de lo prestado). Baja tu capital de trabajo. Di si sale del capital prestado o del propio.",
     retiro_ganancia: "Ganancia que ya cobraste y pasas a tu cuenta o te llevas. No toca el capital.",
+    pago_capital: "Usas ganancia ya cobrada para pagar parte del capital prestado. Ej: te prestaron $22 y pagas $10 con la ganancia: te quedan debiendo $12 y esos $10 pasan a ser capital propio. El capital total no cambia y la plata sale en efectivo para quien te prestó.",
   };
+  const duenoSel = (tipo === "aporte" || tipo === "retiro_capital")
+    ? `<label class="f" for="f-cdueno">¿De quién es este capital?</label><select id="f-cdueno" class="in">
+        <option value="prestado">Prestado (de otra persona)</option>
+        <option value="propio">Propio (tuyo)</option></select>` : "";
   openSheet(CAP_TITULOS[tipo] || CAP_TITULOS.aporte, `<p class="note">${notas[tipo] || notas.aporte}</p>
+    ${duenoSel}
     ${numField("f-cusd", "Monto en $", "Ej: 22")}
     ${numField("f-cbs", "…o monto en Bs", "Ej: 8.800")}
     <label class="f" for="f-cfecha">Fecha</label><input id="f-cfecha" class="in" type="date" value="${dayKey(Date.now())}">
-    <label class="f" for="f-cnota">Nota (opcional)</label><input id="f-cnota" class="in" maxlength="80" placeholder="${tipo === "aporte" ? "Ej: capital que me prestaron" : "Ej: se lo pasé a su cuenta"}">
+    <label class="f" for="f-cnota">Nota (opcional)</label><input id="f-cnota" class="in" maxlength="80" placeholder="${tipo === "aporte" ? "Ej: capital que me prestaron" : tipo === "pago_capital" ? "Ej: le pagué parte del capital" : "Ej: se lo pasé a su cuenta"}">
     <div class="preview" id="f-prev"></div>
     <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar</button>
     <div class="gap"></div><button class="btn sec" id="f-back">← Volver a la liquidación</button>`);
   document.getElementById("f-back").onclick = () => sheetCapital();
-  if (tipo === "retiro_ganancia" && !S.old) loadOld().then(() => prev()).catch(() => prev());
+  if ((tipo === "retiro_ganancia" || tipo === "pago_capital") && !S.old) loadOld().then(() => prev()).catch(() => prev());
+  const dueno = () => (document.getElementById("f-cdueno")?.value === "propio" ? "propio" : "prestado");
   const amt = () => { const u = parseNum(val("f-cusd")); if (u > 0) return u; const b = parseNum(val("f-cbs"), { thousandsDot: true }); return b > 0 && S.tasa > 0 ? b / S.tasa : NaN; };
   const prev = () => {
     const el = document.getElementById("f-prev"); if (!el) return;
     const a = amt(), L = liquidacion(D(), computeNow());
     let extra = "";
-    if (tipo === "aporte") extra = `<br>Tu capital de trabajo quedará en <b>${usd(L.capitalNeto + (a > 0 ? a : 0))}</b>.`;
-    else if (tipo === "retiro_capital") extra = `<br>Capital de trabajo: <b>${usd(L.capitalNeto)}</b>${a > 0 ? ` → quedará en <b>${usd(L.capitalNeto - a)}</b>` : ""}.`;
+    if (tipo === "aporte") extra = `<br>Capital ${dueno()}: <b>${usd(dueno() === "propio" ? L.capitalPropio : L.capitalPrestado)}</b>${a > 0 ? ` → quedará en <b>${usd((dueno() === "propio" ? L.capitalPropio : L.capitalPrestado) + a)}</b>` : ""}. Capital total: <b>${usd(L.capitalNeto + (a > 0 ? a : 0))}</b>.`;
+    else if (tipo === "retiro_capital") extra = `<br>Capital ${dueno()}: <b>${usd(dueno() === "propio" ? L.capitalPropio : L.capitalPrestado)}</b>${a > 0 ? ` → quedará en <b>${usd((dueno() === "propio" ? L.capitalPropio : L.capitalPrestado) - a)}</b>` : ""}.`;
+    else if (tipo === "pago_capital") extra = S.old || !S.oldLoading
+      ? `<br>Capital prestado: <b>${usd(L.capitalPrestado)}</b>${a > 0 ? ` → quedará en <b>${usd(L.capitalPrestado - a)}</b>` : ""}. Capital propio: <b>${usd(L.capitalPropio)}</b>${a > 0 ? ` → quedará en <b>${usd(L.capitalPropio + a)}</b>` : ""}.<br>Disponible de ganancia: <b class="green">${usd(L.disponibleEfectivo)}</b>${a > 0 ? ` · después del pago quedará <b>${usd(L.disponibleEfectivo - a)}</b>` : ""}.`
+      : `<br>⏳ Cargando historial para calcular lo disponible…`;
     else extra = S.old || !S.oldLoading
       ? `<br>Disponible para retirar: <b class="green">${usd(L.disponibleEfectivo)}</b>${a > 0 ? ` · después de este retiro quedará <b>${usd(L.disponibleEfectivo - a)}</b>` : ""}.`
       : `<br>⏳ Cargando historial para calcular lo disponible…`;
     el.innerHTML = `${a > 0 ? `Monto: <b>${usd(a)}</b> · ${bsOnly(a)}` : "Escribe el monto."}${extra}${!(parseNum(val("f-cusd")) > 0) && parseNum(val("f-cbs"), { thousandsDot: true }) > 0 && !(S.tasa > 0) ? `<br><span class="red">Pon la tasa para usar Bs.</span>` : ""}`;
   };
-  document.getElementById("ov").addEventListener("input", prev); prev();
+  document.getElementById("ov").addEventListener("input", prev);
+  document.getElementById("ov").addEventListener("change", prev); prev();
   document.getElementById("f-ok").onclick = async () => {
     const err = document.getElementById("f-err"); err.textContent = "";
     const a = amt(); if (!(a > 0)) return (err.textContent = "Escribe el monto.");
@@ -1749,18 +1785,25 @@ function sheetCapitalMov(tipo = "aporte") {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(fv)) return (err.textContent = "Pon la fecha.");
     if (fv > dayKey(Date.now())) return (err.textContent = "La fecha no puede ser futura.");
     const L = liquidacion(D(), computeNow());
-    if (tipo === "retiro_capital" && a > L.capitalNeto + 0.004)
-      return (err.textContent = L.capitalNeto > 0.004 ? `Tu capital de trabajo es ${usd(L.capitalNeto)}. No puedes retirar más que eso.` : "Primero anota el aporte de capital.");
-    if (tipo === "retiro_ganancia") {
+    if (tipo === "retiro_capital") {
+      const saldo = dueno() === "propio" ? L.capitalPropio : L.capitalPrestado;
+      if (a > saldo + 0.004)
+        return (err.textContent = saldo > 0.004 ? `Tu capital ${dueno()} es ${usd(saldo)}. No puedes retirar más que eso.` : `No tienes capital ${dueno()} anotado. Primero anota el aporte.`);
+    }
+    if (tipo === "retiro_ganancia" || tipo === "pago_capital") {
       if (!S.old && S.oldLoading) return (err.textContent = "Espera que cargue el historial…");
+      if (tipo === "pago_capital" && a > L.capitalPrestado + 0.004)
+        return (err.textContent = L.capitalPrestado > 0.004 ? `El capital prestado es ${usd(L.capitalPrestado)}. No puedes pagar más que eso.` : "No tienes capital prestado anotado para pagar.");
       if (a > L.disponibleEfectivo + 0.004)
-        return (err.textContent = L.disponibleEfectivo > 0.004 ? `Lo disponible para retirar es ${usd(L.disponibleEfectivo)}. Más que eso tocaría el capital.` : "Todavía no hay ganancia cobrada disponible para retirar.");
+        return (err.textContent = L.disponibleEfectivo > 0.004 ? (tipo === "pago_capital" ? `Lo disponible de ganancia es ${usd(L.disponibleEfectivo)}. Más que eso tocaría el capital.` : `Lo disponible para retirar es ${usd(L.disponibleEfectivo)}. Más que eso tocaría el capital.`) : (tipo === "pago_capital" ? "Todavía no hay ganancia cobrada disponible para pagar capital." : "Todavía no hay ganancia cobrada disponible para retirar."));
     }
     const btn = document.getElementById("f-ok"); btn.disabled = true;
     try {
       const at = fv === dayKey(Date.now()) ? Date.now() : keyMs(fv) + 12 * 3600e3;
-      await S.fb.F.addDoc(userCol("capital"), { tipo, amount: r2(a), nota: val("f-cnota").trim().slice(0, 80), tasa: S.tasa || null, at, createdAt: S.fb.F.serverTimestamp() });
-      toast(tipo === "aporte" ? `💰 Capital anotado: ${usd(a)}` : tipo === "retiro_ganancia" ? `💸 Retiro de ganancia: ${usd(a)}` : `Retiro de capital: ${usd(a)}`);
+      const mov = { tipo, amount: r2(a), nota: val("f-cnota").trim().slice(0, 80), tasa: S.tasa || null, at, createdAt: S.fb.F.serverTimestamp() };
+      if (tipo === "aporte" || tipo === "retiro_capital") mov.dueno = dueno();
+      await S.fb.F.addDoc(userCol("capital"), mov);
+      toast(tipo === "aporte" ? `💰 Capital ${dueno()} anotado: ${usd(a)}` : tipo === "retiro_ganancia" ? `💸 Retiro de ganancia: ${usd(a)}` : tipo === "pago_capital" ? `🤝 Pago de capital con ganancia: ${usd(a)}` : `Retiro de capital ${dueno()}: ${usd(a)}`);
       sheetCapital();
     } catch (e) { btn.disabled = false; err.textContent = e.message || String(e); }
   };
