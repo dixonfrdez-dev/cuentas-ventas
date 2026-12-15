@@ -920,7 +920,7 @@ async function exportJson() {
   a.download = `cuentas-de-ventas-${dayKey(Date.now())}.json`;
   document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
 }
-const WRITE_ACTS = new Set(["compra", "venta", "abono", "cliente", "borrar", "tasa", "gasto", "consumo", "capital", "datos-pago"]);
+const WRITE_ACTS = new Set(["compra", "venta", "abono", "cliente", "borrar", "tasa", "gasto", "consumo", "capital", "datos-pago", "producto", "producto-restaurar"]);
 function planPill(x) {
   if ((x.email || "").toLowerCase() === OWNER_EMAIL) return `<span class="tag g">Dueño · gratis</span>`;
   if ((x.status || "pendiente") !== "aprobado") return "";
@@ -939,7 +939,7 @@ function pricePill(x) {
 }
 function planBtns(x) {
   if ((x.email || "").toLowerCase() === OWNER_EMAIL || (x.status || "pendiente") !== "aprobado") return "";
-  return `<button class="btn green-b small" data-act="plan" data-id="${esc(x.id)}" data-m="1">+1 mes</button><button class="btn green-b small" data-act="plan" data-id="${esc(x.id)}" data-m="3">+3 meses</button><button class="btn red-b small" data-act="plan" data-id="${esc(x.id)}" data-m="0">Quitar</button><button class="btn sec small" data-act="plan" data-id="${esc(x.id)}" data-m="-1">${x.free === true ? "Quitar gratis" : "💝 Gratis siempre"}</button><button class="btn sec small" data-act="precio" data-id="${esc(x.id)}">💲 Precio especial</button>`;
+  return `<button class="btn green-b small" data-act="plan" data-id="${esc(x.id)}" data-m="1">+1 mes</button><button class="btn green-b small" data-act="plan" data-id="${esc(x.id)}" data-m="3">+3 meses</button><button class="btn sec small" data-act="plan-menos" data-id="${esc(x.id)}">−1 mes</button><button class="btn sec small" data-act="plan-fecha" data-id="${esc(x.id)}">📅 Fecha exacta</button><button class="btn red-b small" data-act="plan" data-id="${esc(x.id)}" data-m="0">Quitar</button><button class="btn sec small" data-act="plan" data-id="${esc(x.id)}" data-m="-1">${x.free === true ? "Quitar gratis" : "💝 Gratis siempre"}</button><button class="btn sec small" data-act="precio" data-id="${esc(x.id)}">💲 Precio especial</button>`;
 }
 function cobroCard() {
   const pg = S.pago || P.cleanPago(null);
@@ -1011,6 +1011,46 @@ async function changePlan(id, months) {
   }
   try { await F.updateDoc(F.doc(S.fb.db, "users", id), { ...upd, planChangedAt: F.serverTimestamp() }); toast(months > 0 ? `+${months} mes${months > 1 ? "es" : ""} ✅` : "Acceso quitado"); }
   catch (e) { toast("No se pudo: " + (e.code || e.message)); }
+}
+
+// −1 mes: corregir si se puso un mes de más (baja 30 días de paidUntil).
+async function menosMes(id) {
+  const x = S.adminUsers.find((u) => u.id === id); if (!x) return;
+  const cur = P.tsMs(x.paidUntil);
+  if (!cur) { toast("No tiene mes pagado que bajar (está en prueba o gratis)"); return; }
+  const nuevo = P.subtractMonth(cur), now = Date.now();
+  const quien = x.name || x.email || "";
+  const msg = nuevo <= now
+    ? `¿Bajarle un mes a ${quien}? Quedaría vencido el ${dayOnly(nuevo)} y no podría anotar. ¿Seguro?`
+    : `¿Bajarle un mes a ${quien}? Vencería el ${dayOnly(nuevo)} (antes ${dayOnly(cur)}).`;
+  if (!confirm(msg)) return;
+  const { F } = S.fb;
+  try { await F.updateDoc(F.doc(S.fb.db, "users", id), { paidUntil: F.Timestamp.fromMillis(nuevo), planChangedAt: F.serverTimestamp() }); toast(`−1 mes ✅ Vence el ${dayOnly(nuevo)}${x.free === true ? " (sigue 💝 Gratis siempre)" : ""}`); }
+  catch (e) { toast("No se pudo: " + (e.code || e.message)); }
+}
+// 📅 Fecha exacta: poner el vencimiento en la fecha que pagó, fin del día en Caracas.
+function sheetFechaExacta(id) {
+  const x = S.adminUsers.find((u) => u.id === id); if (!x) return;
+  const cur = P.tsMs(x.paidUntil), st = P.planState(x, Date.now(), false);
+  const actual = x.free === true ? "💝 Gratis siempre (esta fecha no le afecta mientras siga gratis)"
+    : st.kind === "paid" ? `Pagado hasta el <b>${esc(dayOnly(st.until))}</b>`
+    : st.kind === "trial" ? `En prueba gratis hasta el <b>${esc(dayOnly(st.until))}</b>`
+    : "Vencido";
+  openSheet("📅 Fecha exacta de vencimiento", `<p class="note">Para <b>${esc(x.name || x.email || "")}</b>. Ahora: ${actual}.</p>
+    <label class="f" for="pf-fecha">Vence el día</label><input id="pf-fecha" class="in" type="date" value="${P.dateInputValue(cur && cur > Date.now() ? cur : Date.now() + 30 * P.DAY)}">
+    <p class="note">Queda pagado hasta el final de ese día (hora de Venezuela). Sirve si pagó por una fecha o unos meses exactos.</p>
+    <div class="err" id="pf-err"></div>
+    <button class="btn" id="pf-save">Guardar fecha</button>
+    <button class="btn sec" data-close>Cancelar</button>`);
+  document.getElementById("pf-save").onclick = async () => {
+    const err = document.getElementById("pf-err");
+    const ms = P.exactDateEndMs(val("pf-fecha"));
+    if (ms == null) { err.textContent = "Escoge una fecha válida."; return; }
+    if (ms <= Date.now() && !confirm(`Esa fecha ya pasó: quedaría vencido el ${dayOnly(ms)}. ¿Seguro?`)) return;
+    const { F } = S.fb;
+    try { await F.updateDoc(F.doc(S.fb.db, "users", id), { paidUntil: F.Timestamp.fromMillis(ms), planChangedAt: F.serverTimestamp() }); closeSheet(); toast(`📅 Pagado hasta el ${dayOnly(ms)} ✅${x.free === true ? " (sigue 💝 Gratis siempre)" : ""}`); }
+    catch (e) { err.textContent = "No se pudo guardar: " + (e.code || e.message); }
+  };
 }
 
 function renderWaiting() {
@@ -1130,12 +1170,16 @@ function gananciaProductoCard(calc) {
 }
 
 function viewInventario(calc) {
-  const items = Object.values(calc.prod).sort((a, b) => a.name.localeCompare(b.name));
+  const all = Object.values(calc.prod).sort((a, b) => a.name.localeCompare(b.name));
+  const items = all.filter((p) => !p.oculto);
+  const ocultos = all.filter((p) => p.oculto);
   return `<div class="card"><h2>🥐 Inventario</h2>
-    ${items.length ? `<div class="list">${items.map((p) => `<div class="row"><div class="l"><div class="t">${esc(p.name)}</div>
+    ${items.length ? `<div class="list">${items.map((p) => `<div class="row tap" data-act="producto" data-id="${esc(p.id)}"><div class="l"><div class="t">${esc(p.name)}</div>
       <div class="s">Compraste ${qtyFmt(p.bought)} · vendiste ${qtyFmt(p.sold)}${p.consumed > 0 ? ` · 🍽️ consumo/merma ${qtyFmt(p.consumed)}` : ""} · costo prom. ${usd(p.qty > 0 ? p.cost / p.qty : 0)}</div></div>
       <div class="r"><div class="a">${qtyFmt(p.qty)} quedan</div><div class="s">${money(Math.max(0, p.cost))}</div></div></div>`).join("")}</div>`
       : `<div class="empty">Todavía no hay productos. Toca <b>Comprar</b> en Inicio para anotar tu primera compra.</div>`}
+    ${items.length ? `<p class="note">Toca un producto para corregirlo o borrarlo si lo anotaste mal.</p>` : ""}
+    ${ocultos.length ? `<h3>🙈 Productos ocultos (${ocultos.length})</h3><div class="list">${ocultos.map((p) => `<div class="row"><div class="l"><div class="t">${esc(p.name)}</div><div class="s">Oculto: no sale al vender ni al comprar, su historial sigue en tus cuentas</div></div><button class="btn sec small" data-act="producto-restaurar" data-id="${esc(p.id)}">Restaurar</button></div>`).join("")}</div>` : ""}
   </div>${gananciaProductoCard(calc)}<button class="btn" data-act="compra">🛒 Anotar compra</button><div class="gap"></div><button class="btn sec" data-act="consumo">🍽️ Consumo / merma</button>`;
 }
 
@@ -1329,7 +1373,7 @@ function wireBulto(p) {
 }
 
 function productOptions(selId) {
-  const ps = [...S.data.products].sort((a, b) => a.name.localeCompare(b.name));
+  const ps = S.data.products.filter((p) => !p.oculto).sort((a, b) => a.name.localeCompare(b.name));
   return ps.map((p) => `<option value="${esc(p.id)}" ${p.id === selId ? "selected" : ""}>${esc(p.name)}</option>`).join("") + `<option value="__new">+ Producto nuevo…</option>`;
 }
 async function ensureProduct(selId, newName) {
@@ -1337,7 +1381,7 @@ async function ensureProduct(selId, newName) {
   const name = newName.trim();
   if (!name) throw new Error("Escribe el nombre del producto.");
   const exist = S.data.products.find((p) => p.name.toLowerCase() === name.toLowerCase());
-  if (exist) return exist;
+  if (exist) { if (exist.oculto) { exist.oculto = false; await S.fb.F.updateDoc(S.fb.F.doc(S.fb.db, "users", S.user.uid, "products", exist.id), { oculto: false }); } return exist; }
   const ref = await S.fb.F.addDoc(userCol("products"), { name, createdAt: S.fb.F.serverTimestamp() });
   return { id: ref.id, name };
 }
@@ -1479,11 +1523,11 @@ async function ensureCustomer(selId, newName, phone = "") {
 }
 
 function sheetVenta(type = "contado", custId) {
-  if (!S.data.products.length) { toast("Primero anota una compra para tener productos"); return sheetCompra(); }
+  if (!S.data.products.some((p) => !p.oculto)) { toast("Primero anota una compra para tener productos"); return sheetCompra(); }
   const calc = computeNow();
   openSheet(type === "fiado" ? "📒 Fiar" : "💵 Vender", `
     <div class="seg"><button data-ty="contado" class="g ${type === "contado" ? "on" : ""}">Contado</button><button data-ty="fiado" class="r ${type === "fiado" ? "on" : ""}">Fiado</button></div>
-    <label class="f" for="f-prod">Producto</label><select id="f-prod" class="in">${productOptions(S.data.products[0]?.id)}</select>
+    <label class="f" for="f-prod">Producto</label><select id="f-prod" class="in">${productOptions(S.data.products.find((p) => !p.oculto)?.id)}</select>
     <div id="f-newwrap" class="hidden"><label class="f" for="f-new">Nombre del producto</label><input id="f-new" class="in"></div>
     <div id="f-stock" class="note" style="margin-top:4px"></div>
     <div class="two"><div>${numField("f-qty", "Cantidad", "Ej: 20")}</div><div>${numField("f-price", "Precio c/u ($)", "Ej: 2,50")}</div></div>
@@ -1620,12 +1664,63 @@ function sheetGasto() {
 }
 
 
+
+// 🗑️ Borrar producto anotado mal. Si tiene movimientos NO se borra de raíz:
+// se oculta (oculto:true) para no dañar ganancia, historial ni el cuadre de capital.
+function productoTieneMovimientos(id, calcP) {
+  const d = D();
+  if ((calcP?.bought || 0) > 0 || (calcP?.sold || 0) > 0 || (calcP?.consumed || 0) > 0) return true;
+  return [...(d.purchases || []), ...(d.sales || []), ...(d.consumos || [])].some((x) => x.productId === id);
+}
+function sheetProducto(id) {
+  const calc = computeNow();
+  const p = calc.prod[id] || S.data.products.find((x) => x.id === id);
+  if (!p) return;
+  const conMov = productoTieneMovimientos(id, p);
+  openSheet("🥐 Producto", `
+    <label class="f" for="pr-name">Nombre</label><input id="pr-name" class="in" value="${esc(p.name)}" maxlength="60">
+    ${numField("pr-precio", "Precio de venta en $ (opcional)", "Ej: 2,50", p.precioVenta > 0 ? String(p.precioVenta).replace(".", ",") : "")}
+    <p class="note">Compraste ${qtyFmt(p.bought || 0)} · vendiste ${qtyFmt(p.sold || 0)}${p.consumed > 0 ? ` · 🍽️ consumo/merma ${qtyFmt(p.consumed)}` : ""} · quedan ${qtyFmt(p.qty || 0)}</p>
+    <div class="err" id="pr-err"></div>
+    <button class="btn" id="pr-save">Guardar</button>
+    <button class="btn red-b" id="pr-del">🗑️ Borrar producto</button>
+    <button class="btn sec" data-close>Cancelar</button>`);
+  document.getElementById("pr-save").onclick = async () => {
+    const err = document.getElementById("pr-err");
+    const name = val("pr-name").trim();
+    if (!name) { err.textContent = "Escribe el nombre."; return; }
+    const precioVenta = parseNum(val("pr-precio")) || 0;
+    try {
+      await S.fb.F.setDoc(S.fb.F.doc(S.fb.db, "users", S.user.uid, "products", id), { name, precioVenta }, { merge: true });
+      closeSheet(); toast("Producto guardado ✅");
+    } catch (e) { err.textContent = "No se pudo guardar: " + (e.code || e.message); }
+  };
+  document.getElementById("pr-del").onclick = async () => {
+    const ref = S.fb.F.doc(S.fb.db, "users", S.user.uid, "products", id);
+    try {
+      if (conMov) {
+        if (!confirm(`«${p.name}» tiene movimientos, así que no se borra de raíz: se oculta para no dañar tus cuentas. Dejará de salir en inventario, al vender y al comprar, pero su historial y ganancia quedan. Lo puedes restaurar en Inventario. ¿Ocultarlo?`)) return;
+        await S.fb.F.setDoc(ref, { oculto: true }, { merge: true });
+        closeSheet(); toast("🙈 Producto oculto. Tus cuentas no cambian");
+      } else {
+        if (!confirm(`¿Borrar «${p.name}»? No tiene movimientos, se borra completo.`)) return;
+        await S.fb.F.deleteDoc(ref);
+        closeSheet(); toast("🗑️ Producto borrado");
+      }
+    } catch (e) { document.getElementById("pr-err").textContent = "No se pudo: " + (e.code || e.message); }
+  };
+}
+async function restaurarProducto(id) {
+  try { await S.fb.F.setDoc(S.fb.F.doc(S.fb.db, "users", S.user.uid, "products", id), { oculto: false }, { merge: true }); toast("Producto restaurado ✅"); }
+  catch (e) { toast("No se pudo restaurar: " + (e.code || e.message)); }
+}
+
 // 🍽️ Consumo / merma: sale del inventario sin venderse (se lo comieron, se dañó, se regaló).
 // Se pierde solo el costo promedio; no suma venta, ni cobrado, ni deuda.
 const MOTIVOS = [["consumo", "🍽️ Consumo"], ["merma", "📉 Merma"], ["regalo", "🎁 Regalo"], ["danado", "💥 Dañado"]];
 function sheetConsumo() {
   const calc = computeNow();
-  const items = Object.values(calc.prod).filter((p) => p.qty > 1e-9).sort((a, b) => a.name.localeCompare(b.name));
+  const items = Object.values(calc.prod).filter((p) => !p.oculto && p.qty > 1e-9).sort((a, b) => a.name.localeCompare(b.name));
   if (!items.length) { toast("No tienes mercancía en inventario"); return; }
   openSheet("🍽️ Consumo / merma", `<p class="note">Para lo que salió del inventario sin venderse: se lo comieron, se dañó, se venció o lo regalaste. Se descuenta solo el <b>costo</b>, no el precio de venta, y no suma venta ni deuda.</p>
     <label class="f" for="f-prod">Producto</label><select id="f-prod" class="in">${items.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} — quedan ${qtyFmt(p.qty)}</option>`).join("")}</select>
@@ -2064,6 +2159,8 @@ function bindCommon() {
       else if (a === "abono") sheetAbono();
       else if (a === "gasto") sheetGasto();
       else if (a === "consumo") sheetConsumo();
+      else if (a === "producto") sheetProducto(el.dataset.id);
+      else if (a === "producto-restaurar") restaurarProducto(el.dataset.id);
       else if (a === "capital-ver") sheetCapital();
       else if (a === "capital") sheetCapitalMov(el.dataset.tipo || "aporte");
       else if (a === "cliente") sheetCliente();
@@ -2074,6 +2171,8 @@ function bindCommon() {
       else if (a === "export-json") exportJson();
       else if (a === "plan") changePlan(el.dataset.id, Number(el.dataset.m));
       else if (a === "precio") sheetPrecio(el.dataset.id);
+      else if (a === "plan-menos") menosMes(el.dataset.id);
+      else if (a === "plan-fecha") sheetFechaExacta(el.dataset.id);
       else if (a === "borrar") {
         const col = { compra: "purchases", venta: "sales", fiado: "sales", abono: "payments", gasto: "expenses", consumo: "consumos", capital: "capital" }[el.dataset.k];
         if (!confirm("¿Borrar este movimiento? Las cuentas se recalculan.")) return;
