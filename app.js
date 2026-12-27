@@ -62,6 +62,13 @@ export function parseNum(raw, { thousandsDot = false } = {}) {
   return Number.isFinite(n) ? n : NaN;
 }
 
+/** Abono en $ o en Bs: si escribe Bs, convierte con la tasa guardada. Devuelve {usd, bs|null} o null. */
+export function abonoCalc({ usdAmt = NaN, bsAmt = NaN, tasa = 0 } = {}) {
+  if (Number(usdAmt) > 0) return { usd: Math.round(Number(usdAmt)*100)/100, bs: null };
+  if (Number(bsAmt) > 0 && Number(tasa) > 0) return { usd: Math.round((Number(bsAmt)/Number(tasa))*100)/100, bs: Math.round(Number(bsAmt)*100)/100 };
+  return null;
+}
+
 function toast(msg) {
   $toast.textContent = msg;
   $toast.classList.add("show");
@@ -1255,7 +1262,7 @@ function opRow(o, calc, withDel) {
       <div class="r"><div class="a ${cap[2]}">${cap[1]}${usd(x.amount)}</div><div class="s">${bsRec(x.amount, x)}</div></div></div>`;
   }
   if (o.k === "abono") {
-    return `<div class="row pay"><div class="l"><div class="t"><span class="tag v">ABONO</span>${esc(x.customerName)}</div><div class="s">${x.full ? "Pagó todo · " : ""}${whenFmt(x.at)} ${del}</div></div>
+    return `<div class="row pay"><div class="l"><div class="t"><span class="tag v">ABONO</span>${esc(x.customerName)}</div><div class="s">${x.amountBs ? `Pagó ${bs(x.amountBs)} · ` : ""}${x.full ? "Pagó todo · " : ""}${whenFmt(x.at)} ${del}</div></div>
       <div class="r"><div class="a green">+${usd(x.amount)}</div><div class="s">${bsRec(x.amount, x)}</div></div></div>`;
   }
   const i = calc.saleInfo[x.id] || { total: x.qty * x.unitPrice, profit: 0 };
@@ -1614,6 +1621,7 @@ function sheetAbono(custId) {
   openSheet("💰 Anotar abono", `
     <label class="f" for="f-cust">¿Quién pagó?</label><select id="f-cust" class="in">${deb.map((d) => `<option value="${esc(d.id)}" ${d.id === sel ? "selected" : ""}>${esc(d.name)} — debe ${usd(d.balance)}</option>`).join("")}</select>
     ${numField("f-amt", "Monto que pagó ($)", "Ej: 20")}
+    ${numField("f-amtbs", "…o monto que pagó en Bs", S.tasa > 0 ? `Ej: ${fmt(20 * S.tasa, 0)} (tasa ${bs(S.tasa)})` : "Pon la tasa para usar Bs")}
     <div style="margin-top:8px"><button class="btn sec small" id="f-all">Pagó todo</button></div>
     <div class="preview" id="f-prev"></div>
     <div id="f-promwrap" class="hidden">${promesaPicker("a-prom", "📅 ¿Y el resto cuándo? (opcional)", calc.debts[sel]?.promesa || null)}</div>
@@ -1621,27 +1629,28 @@ function sheetAbono(custId) {
   wirePromesa("a-prom");
   const setProm = () => { const v = calc.debts[val("f-cust")]?.promesa; document.getElementById("a-prom-date").value = v ? dayKey(v) : ""; document.getElementById("a-prom-date").dispatchEvent(new Event("change")); };
   const prev = () => {
-    const d = calc.debts[val("f-cust")]; const a = parseNum(val("f-amt"));
+    const d = calc.debts[val("f-cust")]; const ab = abonoCalc({ usdAmt: parseNum(val("f-amt")), bsAmt: parseNum(val("f-amtbs"), { thousandsDot: true }), tasa: S.tasa }); const a = ab ? ab.usd : NaN;
     const rest = d ? d.balance - (a > 0 ? a : 0) : 0;
     document.getElementById("f-promwrap").classList.toggle("hidden", !(a > 0 && rest > 0.004));
-    document.getElementById("f-prev").innerHTML = d ? `Debe: <b>${usd(d.balance)}</b> · ${bsOnly(d.balance)}${a > 0 ? `<br>Después del abono queda: <b class="${rest > 0.004 ? "red" : "green"}">${rest > 0.004 ? usd(rest) : "¡Al día! ✅"}</b>${rest > 0.004 ? " · " + bsOnly(rest) : ""}` : ""}` : "";
+    document.getElementById("f-prev").innerHTML = d ? `Debe: <b>${usd(d.balance)}</b> · ${bsOnly(d.balance)}${a > 0 ? `<br>Abono: <b>${usd(a)}</b>${ab.bs ? ` (${bs(ab.bs)} a tasa ${bs(S.tasa)})` : ""}<br>Después del abono queda: <b class="${rest > 0.004 ? "red" : "green"}">${rest > 0.004 ? usd(rest) : "¡Al día! ✅"}</b>${rest > 0.004 ? " · " + bsOnly(rest) : ""}` : (parseNum(val("f-amtbs"), { thousandsDot: true }) > 0 && !(S.tasa > 0) ? `<br><span class="red">Pon la tasa para abonar en Bs.</span>` : "")}` : "";
   };
   document.getElementById("ov").addEventListener("input", prev);
   document.getElementById("f-cust").onchange = () => { setProm(); prev(); };
-  document.getElementById("f-all").onclick = () => { const d = calc.debts[val("f-cust")]; document.getElementById("f-amt").value = fmt(d.balance); prev(); };
+  document.getElementById("f-all").onclick = () => { const d = calc.debts[val("f-cust")]; document.getElementById("f-amt").value = fmt(d.balance); document.getElementById("f-amtbs").value = ""; prev(); };
   prev();
   document.getElementById("f-ok").onclick = async () => {
     const err = document.getElementById("f-err"); err.textContent = "";
-    const d = calc.debts[val("f-cust")]; const a = parseNum(val("f-amt"));
-    if (!(a > 0)) return (err.textContent = "Escribe cuánto pagó.");
+    const d = calc.debts[val("f-cust")]; const ab = abonoCalc({ usdAmt: parseNum(val("f-amt")), bsAmt: parseNum(val("f-amtbs"), { thousandsDot: true }), tasa: S.tasa }); const a = ab ? ab.usd : NaN;
+    if (parseNum(val("f-amtbs"), { thousandsDot: true }) > 0 && !(parseNum(val("f-amt")) > 0) && !(S.tasa > 0)) return (err.textContent = "Pon la tasa para abonar en Bs.");
+    if (!(a > 0)) return (err.textContent = "Escribe cuánto pagó, en $ o en Bs.");
     if (a > d.balance + 0.004) return (err.textContent = `Debe solo ${usd(d.balance)}.`);
     const btn = document.getElementById("f-ok"); btn.disabled = true;
     try {
-      await S.fb.F.addDoc(userCol("payments"), { customerId: d.id, customerName: d.name, amount: r2(a), full: Math.abs(a - d.balance) < 0.005, tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() });
+      await S.fb.F.addDoc(userCol("payments"), { customerId: d.id, customerName: d.name, amount: r2(a), ...(ab.bs ? { amountBs: ab.bs } : {}), full: Math.abs(a - d.balance) < 0.005, tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() });
       // fecha prometida: pagó todo → se quita; abono parcial → la nueva fecha (o se quita si la dejó vacía)
       const full = d.balance - a <= 0.004, pm = full ? null : promesaVal("a-prom");
       if (S.data.customers.some((c) => c.id === d.id) && (pm || d.promesa)) await S.fb.F.setDoc(custRef(d.id), pm ? { promesa: pm } : { promesa: S.fb.F.deleteField(), promesaNota: S.fb.F.deleteField() }, { merge: true });
-      closeSheet(); toast(Math.abs(a - d.balance) < 0.005 ? `${d.name} quedó al día ✅` : `Abono guardado: ${usd(a)}`);
+      closeSheet(); toast(Math.abs(a - d.balance) < 0.005 ? `${d.name} quedó al día ✅` : `Abono guardado: ${usd(a)}${ab.bs ? ` (${bs(ab.bs)})` : ""}`);
     } catch (e) { btn.disabled = false; err.textContent = e.message || String(e); }
   };
 }
