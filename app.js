@@ -838,7 +838,7 @@ function scheduleRender() { clearTimeout(rt); rt = setTimeout(render, 30); }
 // ---------- pantallas ----------
 function renderNotConfigured() {
   $app.innerHTML = `<div class="auth">${estiloFloat()}
-    <div class="logo"><img src="icons/icon-192.png" alt=""><h1>Cuentas de Ventas</h1></div>
+    <div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1></div>
     <div class="card"><h2>⚙️ Falta conectar Firebase</h2>
     <p class="note">Abre el archivo <b>firebase-config.js</b> y pega ahí los datos de tu app web de Firebase (apiKey, authDomain, projectId…). Los pasos están en <b>INSTRUCCIONES.md</b>.</p></div></div>`;
 }
@@ -846,7 +846,7 @@ function renderNotConfigured() {
 let authMode = "login";
 function renderAuth(msg = "", ok = "") {
   $app.innerHTML = `<div class="auth">${estiloFloat()}
-    <div class="logo"><img src="icons/icon-192.png" alt=""><h1>Cuentas de Ventas</h1><p>Compras, ventas, fiados y ganancias ${ESTILOS[estilo].sub}</p></div>
+    <div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1><p>Compras, ventas, fiados y ganancias ${ESTILOS[estilo].sub}</p></div>
     <div class="card">
       <div class="switch"><button data-mode="login" class="${authMode === "login" ? "on" : ""}">Entrar</button><button data-mode="signup" class="${authMode === "signup" ? "on" : ""}">Crear cuenta</button></div>
       ${authMode === "signup" ? `<label class="f" for="a-name">Tu nombre</label><input id="a-name" class="in" autocomplete="name" placeholder="Ej: María">` : ""}
@@ -1085,7 +1085,7 @@ function renderWaiting() {
   const st = S.profile?.status;
   const blocked = st === "bloqueado";
   const waAviso = blocked ? "" : P.avisoAprobacionLink(S.pago?.whatsapp, APP_NAME, S.user.email);
-  $app.innerHTML = `<div class="auth">${estiloFloat()}<div class="logo"><img src="icons/icon-192.png" alt=""><h1>Cuentas de Ventas</h1></div>
+  $app.innerHTML = `<div class="auth">${estiloFloat()}<div class="logo"><img src="icon-192.png" alt=""><h1>Cuentas de Ventas</h1></div>
     <div class="card center-msg">
       <div class="em">${blocked ? "🚫" : "⏳"}</div>
       <h2>${blocked ? "Tu acceso está bloqueado" : "Esperando aprobación"}</h2>
@@ -1114,7 +1114,7 @@ function render() {
   else if (S.tab === "historial") body = viewHistorial(calc);
   else if (S.tab === "admin" && S.isAdmin) body = viewAdmin();
   $app.innerHTML = `<div class="wrap">
-    <div class="topbar"><div class="brand"><img src="icons/icon-192.png" alt="">Cuentas de Ventas</div>
+    <div class="topbar"><div class="brand"><img src="icon-192.png" alt="">Cuentas de Ventas</div>
       <div style="display:flex;align-items:center;gap:6px"><span class="who">${esc(S.profile?.name || S.user.email)}</span><button class="btn sec small share-top" data-share aria-label="Compartir la app">📤<span class="share-lbl"> Compartir</span></button>${estiloBtn()}<button class="btn sec small" data-act="logout">Salir</button></div></div>
     ${S.tab !== "admin" ? planBar() : ""}
     ${body}
