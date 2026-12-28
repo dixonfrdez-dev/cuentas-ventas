@@ -354,6 +354,15 @@ export function liquidacion(data, calc) {
     faltaEfectivo: disponible - disponibleEfectivo };
 }
 
+/** 🧮 Cuadre: compara lo que hay de verdad contra el efectivo esperado.
+ *  diferencia < 0 falta (gasto de ajuste +), > 0 sobra (ingreso: gasto negativo). */
+export function cuadreCaja(esperado, hay, capitalNeto = 0) {
+  const diferencia = Math.round(((Number(hay)||0) - (Number(esperado)||0)) * 100) / 100;
+  const grande = Math.abs(diferencia) > 0.004 && (capitalNeto > 0 ? Math.abs(diferencia) >= capitalNeto * 0.5 : Math.abs(diferencia) >= 10);
+  return { esperado: Number(esperado)||0, hay: Number(hay)||0, diferencia, ajuste: -diferencia, grande,
+    tipo: Math.abs(diferencia) <= 0.004 ? "cuadra" : diferencia < 0 ? "falta" : "sobra" };
+}
+
 // ---------- estado ----------
 const S = {
   fb: null, user: null, profile: null, isAdmin: false,
@@ -1247,8 +1256,9 @@ function opRow(o, calc, withDel) {
       <div class="r"><div class="a">−${usd(tot)}</div><div class="s">${bsRec(tot, x)}</div></div></div>`;
   }
   if (o.k === "gasto") {
-    return `<div class="row buy"><div class="l"><div class="t"><span class="tag r">GASTO</span>${esc(x.note || "De la ganancia")}</div><div class="s">${whenFmt(x.at)} ${del}</div></div>
-      <div class="r"><div class="a red">−${usd(x.amount)}</div><div class="s">${bsRec(x.amount, x)}</div></div></div>`;
+    const ing = Number(x.amount) < 0;
+    return `<div class="row ${ing ? "pay" : "buy"}"><div class="l"><div class="t"><span class="tag ${ing ? "g" : "r"}">${ing ? "INGRESO DE AJUSTE" : "GASTO"}</span>${esc(x.note || "De la ganancia")}</div><div class="s">${whenFmt(x.at)} ${del}</div></div>
+      <div class="r"><div class="a ${ing ? "green" : "red"}">${ing ? "+" : "−"}${usd(Math.abs(x.amount))}</div><div class="s">${bsRec(Math.abs(x.amount), x)}</div></div></div>`;
   }
   if (o.k === "consumo") {
     const costoM = (calc.consumoInfo?.[x.id]?.cost) ?? x.qty * (Number(x.unitCost) || 0);
@@ -1856,13 +1866,63 @@ function sheetCapital() {
     ${L.faltaEfectivo > 0.004 ? `<br><span class="red">Ojo: la ganancia disponible es ${usd(L.disponible)}, pero en efectivo solo debería haber ${usd(Math.max(0, L.efectivo))}. El resto está en mercancía o fiado por cobrar.</span>` : ""}
     ${L.efectivo < -0.004 ? `<br><span class="red">Ojo: el efectivo sale negativo. Revisa si falta anotar un aporte de capital o si gastaste de más.</span>` : ""}</div>
     <p class="note">${L.cuadra ? "✅ Cuadra: efectivo + inventario + por cobrar = capital + ganancia vendida − gastos − retiros − pagos de capital." : `⚠️ No cuadra por ${usd(Math.abs(L.diferencia))}. Puede ser mercancía vendida sin stock, un abono de más o un movimiento borrado. Revisa el historial.`}</p>
-    <button class="btn" data-cap-tipo="retiro_ganancia">💸 Anotar retiro de ganancia</button><div class="gap"></div>
+    <button class="btn" id="cap-cuadre">🧮 Cuadrar con lo que hay</button><div class="gap"></div>
+    <button class="btn sec" data-cap-tipo="retiro_ganancia">💸 Anotar retiro de ganancia</button><div class="gap"></div>
     <button class="btn sec" data-cap-tipo="pago_capital">🤝 Pagar capital con ganancia</button><div class="gap"></div>
     <div class="two"><button class="btn sec" data-cap-tipo="aporte">➕ Aporte de capital</button><button class="btn sec" data-cap-tipo="retiro_capital">➖ Retiro de capital</button></div>
     <div class="gap"></div><button class="btn sec" data-close>Cerrar</button>`;
     body.querySelectorAll("[data-cap-tipo]").forEach((b) => (b.onclick = () => { if (readOnly()) return sheetPago(); sheetCapitalMov(b.dataset.capTipo); }));
+    const bc = document.getElementById("cap-cuadre"); if (bc) bc.onclick = () => { if (readOnly()) return sheetPago(); sheetCuadre(); };
   };
   loadOld().then(() => draw(false)).catch(() => draw(true));
+}
+
+function sheetCuadre() {
+  openSheet("🧮 Cuadrar con lo que hay", `<p class="note">Escribe lo que hay de verdad. La app compara contra el efectivo que debería haber y te muestra la diferencia. <b>Nunca ajusta solo:</b> tú confirmas.</p>
+    ${numField("f-qcbs", "Saldo en cuenta (Bs)", "Ej: 18.789,88")}
+    ${numField("f-qcusd", "…o saldo en cuenta ($)", "Ej: 19,80")}
+    ${numField("f-qefusd", "Efectivo físico ($)", "Ej: 0")}
+    ${numField("f-qefbs", "…o efectivo físico (Bs)", "Ej: 0")}
+    <div class="preview" id="f-prev"></div>
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok" disabled>Anotar ajuste</button>
+    <div class="gap"></div><button class="btn sec" id="f-back">← Volver a la liquidación</button>`);
+  document.getElementById("f-back").onclick = () => sheetCapital();
+  const num = (id, bsF) => { const v = parseNum(val(id), bsF ? { thousandsDot: true } : {}); return v > 0 ? v : 0; };
+  const hay = () => {
+    let h = num("f-qcusd") + num("f-qefusd");
+    const bsTot = num("f-qcbs", true) + num("f-qefbs", true);
+    if (bsTot > 0) { if (!(S.tasa > 0)) return NaN; h += bsTot / S.tasa; }
+    return h;
+  };
+  const prev = () => {
+    const el = document.getElementById("f-prev"); if (!el) return;
+    const L = liquidacion(D(), computeNow()), h = hay(), btn = document.getElementById("f-ok");
+    if (Number.isNaN(h)) { el.innerHTML = `<span class="red">Pon la tasa para usar Bs.</span>`; btn.disabled = true; return; }
+    const c = cuadreCaja(L.efectivo, h, L.capitalNeto);
+    el.innerHTML = `Efectivo que debería haber: <b>${usd(c.esperado)}</b><br>Hay de verdad: <b>${usd(c.hay)}</b>${S.tasa > 0 ? ` · ${bs(c.hay * S.tasa)}` : ""}<br>` +
+      (c.tipo === "cuadra" ? `<b class="green">✅ Cuadra, no hace falta ajuste.</b>`
+        : c.tipo === "falta" ? `<b class="red">Faltan ${usd(Math.abs(c.diferencia))}</b> — se anotaría como gasto «Ajuste de cuadre, gasto no recordado».`
+        : `<b class="green">Sobran ${usd(c.diferencia)}</b> — se anotaría como ingreso «Ajuste de cuadre».`) +
+      (c.grande ? `<br><span class="red">⚠️ Es una diferencia grande${L.capitalNeto > 0 ? ", casi todo el capital" : ""}. Revisa si falta anotar una compra o un gasto antes de ajustar.</span>` : "");
+    btn.disabled = c.tipo === "cuadra";
+    btn.textContent = c.tipo === "cuadra" ? "Anotar ajuste" : `Anotar ajuste de ${usd(Math.abs(c.diferencia))}`;
+  };
+  document.getElementById("ov").addEventListener("input", prev); prev();
+  document.getElementById("f-ok").onclick = async () => {
+    const err = document.getElementById("f-err"); err.textContent = "";
+    const L = liquidacion(D(), computeNow()), h = hay();
+    if (Number.isNaN(h)) return (err.textContent = "Pon la tasa para usar Bs.");
+    const c = cuadreCaja(L.efectivo, h, L.capitalNeto);
+    if (c.tipo === "cuadra") return (err.textContent = "Ya cuadra, no hace falta ajuste.");
+    if (c.grande && !confirm(`La diferencia es grande: ${usd(Math.abs(c.diferencia))}. ¿Seguro que quieres anotar el ajuste?`)) return;
+    const btn = document.getElementById("f-ok"); btn.disabled = true;
+    try {
+      await S.fb.F.addDoc(userCol("expenses"), { amount: r2(c.ajuste),
+        note: c.tipo === "falta" ? "Ajuste de cuadre, gasto no recordado" : "Ajuste de cuadre",
+        tasa: S.tasa || null, at: Date.now(), createdAt: S.fb.F.serverTimestamp() });
+      toast(`🧮 Ajuste anotado: ${usd(Math.abs(c.diferencia))}`); sheetCapital();
+    } catch (e) { btn.disabled = false; err.textContent = e.message || String(e); }
+  };
 }
 const CAP_TITULOS = { aporte: "➕ Aporte de capital", retiro_capital: "➖ Retiro de capital", retiro_ganancia: "💸 Retiro de ganancia", pago_capital: "🤝 Pagar capital con ganancia" };
 function sheetCapitalMov(tipo = "aporte") {
