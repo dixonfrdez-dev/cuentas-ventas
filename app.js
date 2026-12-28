@@ -1155,6 +1155,7 @@ function viewInicio(calc) {
   ${gananciaCard(t, per[S.period])}
   ${capitalCard()}
   <div class="card"><h3>Últimos movimientos</h3>${historyList(calc, 6)}</div>
+  <div class="card"><h3>💾 Respaldo</h3><p class="note">Baja una copia de todo tu historial (compras, ventas, fiados, abonos y capital).</p><button class="btn sec" data-act="export-json">⬇️ Bajar respaldo</button></div>
   <div class="card"><h3>📤 Compartir la app</h3><p class="note">Pásale el enlace o el QR a quien venda fiado. Tú la apruebas desde el panel 👑.</p><button class="btn" data-share>📤 Compartir la app</button></div>
   ${installBtn()}`;
 }
